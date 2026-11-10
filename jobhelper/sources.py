@@ -301,18 +301,19 @@ def _dedupe(jobs: list[Job]) -> list[Job]:
     return list(seen.values())
 
 
-def search_all(
-    keywords: list[str],
-    include_remote: bool = True,
-    progress: Callable[[float, str], None] | None = None,
-) -> list[Job]:
-    tasks = (
+def _tasks() -> list[tuple]:
+    """Every job board to check, as (fetch function, its argument, display name)."""
+    return (
         [(fetch_workday, e, e[3]) for e in companies.WORKDAY]
         + [(fetch_greenhouse, s, s) for s in companies.GREENHOUSE]
         + [(fetch_lever, s, s) for s in companies.LEVER]
         + [(fetch_ashby, s, s) for s in companies.ASHBY]
         + [(lambda _arg, kw, rem: fetch_hn(kw, rem), None, "Hacker News Who is hiring")]
     )
+
+
+def _run(tasks: list[tuple], keywords: list[str], include_remote: bool,
+         progress: Callable[[float, str], None] | None = None) -> list[Job]:
     found: list[Job] = []
 
     def run(task):
@@ -320,7 +321,7 @@ def search_all(
         try:
             return fn(arg, keywords, include_remote)
         except Exception:  # one broken board must never stop the whole search
-            log.exception("Failed to fetch %s board %s", fn.__name__, _name)
+            log.exception("Failed to fetch %s board %s", getattr(fn, "__name__", "?"), _name)
             return []
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -328,11 +329,29 @@ def search_all(
             found.extend(jobs)
             if progress:
                 progress(done / len(tasks), f"Checked {task[2]} ({len(found)} matching jobs so far)")
+    return found
 
-    jobs = _dedupe(found)
+
+def _enrich(jobs: list[Job]) -> list[Job]:
     for j in jobs:
         slug = j.id.split(":")[1] if j.id.count(":") >= 2 else ""
         if slug in companies.STARTUPS:
             j.extra["startup"] = True
         j.extra.update(visa_info(j.company, j.description))  # H-1B: what the posting says + employer history
     return jobs
+
+
+def search_all(
+    keywords: list[str],
+    include_remote: bool = True,
+    progress: Callable[[float, str], None] | None = None,
+) -> list[Job]:
+    return _enrich(_dedupe(_run(_tasks(), keywords, include_remote, progress)))
+
+
+def search_part(keywords: list[str], include_remote: bool, part: int, parts: int) -> list[Job]:
+    """One slice of the boards (every `parts`-th one, so slow Workday sites are spread out), so a search
+    can run as several short requests. The caller merges the slices and removes duplicates."""
+    if not 0 <= part < parts:
+        raise ValueError("part out of range")
+    return _enrich(_run(_tasks()[part::parts], keywords, include_remote))

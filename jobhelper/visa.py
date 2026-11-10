@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 SPONSORS_FILE = DATA / "h1b_sponsors.json"
+# A copy shipped with the code, so the web version never has to download the USCIS files.
+BUNDLED_FILE = Path(__file__).resolve().parent / "h1b_sponsors.json"
 USCIS_URL = "https://www.uscis.gov/sites/default/files/document/data/h1b_datahubexport-{year}.csv"
 USCIS_YEARS = (2021, 2022, 2023)
 
@@ -121,17 +123,22 @@ def build_sponsor_list(years=USCIS_YEARS) -> dict[str, int]:
             approvals[name] = approvals.get(name, 0) + n
     approvals = {k: v for k, v in approvals.items() if v > 0}
     if approvals:
-        DATA.mkdir(parents=True, exist_ok=True)
-        SPONSORS_FILE.write_text(json.dumps({"years": list(years), "approvals": approvals}))
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            SPONSORS_FILE.write_text(json.dumps({"years": list(years), "approvals": approvals}))
+        except OSError as e:  # read-only disk (e.g. a hosted server): keep the list in memory only
+            log.warning("Could not save H-1B sponsor list: %s", e)
     return approvals
 
 
 @lru_cache(maxsize=1)
 def sponsor_list() -> dict[str, int]:
-    try:
-        return json.loads(SPONSORS_FILE.read_text())["approvals"]
-    except (FileNotFoundError, json.JSONDecodeError, KeyError):
-        return build_sponsor_list()
+    for path in (SPONSORS_FILE, BUNDLED_FILE):
+        try:
+            return json.loads(path.read_text())["approvals"]
+        except (OSError, json.JSONDecodeError, KeyError):
+            continue
+    return build_sponsor_list()
 
 
 def past_h1b_approvals(company: str) -> int:

@@ -3,7 +3,7 @@
 Upload your resume and get a ranked list of matching jobs in **Houston, TX** (and optionally **remote US**),
 with an explanation of why you fit, what's missing, and a tailored cover letter for any job you choose.
 
-It runs on your own computer, in your web browser. All AI features use **one API key** for any
+It runs on your own computer, in your web browser, or as a password-protected website on Vercel (see below). All AI features use **one API key** for any
 free AI provider you choose.
 
 ## What it does
@@ -37,7 +37,7 @@ You need Python 3.10 or newer (`python3 --version` to check).
 cd job-search-helper
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-local.txt
 cp .env.example .env
 ```
 
@@ -62,7 +62,7 @@ When a provider's per-minute limit is hit, the app waits automatically and tells
 
 ```bash
 source .venv/bin/activate
-streamlit run app.py
+streamlit run streamlit_app.py
 ```
 
 Your browser opens at http://localhost:8501. Upload your resume, click **Analyze my resume**, then **Find matching jobs**.
@@ -70,9 +70,11 @@ Stop it with `Ctrl+C` in the terminal.
 
 ## Privacy
 
-- Your resume text is sent only to the AI provider you configured, for analysis. This app does not store it.
-  Check your provider's privacy terms. For full privacy, use Ollama (it runs on your computer).
-- Your application tracker is saved locally in `data/applications.json` (ignored by git).
+- Your resume text is sent to the AI provider you configured, for analysis. Check your provider's privacy terms.
+  For full privacy, use Ollama (it runs on your computer).
+- **Desktop version:** your resume, scan results and tracker are saved locally in `data/` (ignored by git).
+- **Web version:** your resume file and text, profile, jobs, scores, cover letters and tracker are saved in your
+  MongoDB database. Anyone with your MongoDB password can read them, so keep it private and use a strong one.
 - `.env` holds your key and is ignored by git. Never share that file.
 
 ## Notes and limits
@@ -86,6 +88,62 @@ Stop it with `Ctrl+C` in the terminal.
   job-titles box after analyzing your resume.
 - If a company changes its careers system, that company is skipped automatically. You can update or add
   companies in `jobhelper/companies.py`.
+
+## Put it online with Vercel
+
+The web version lives in `api/` (a small Python server) and `public/` (the page). It reuses the same
+`jobhelper/` code, so search, scoring and cover letters work the same way as on your computer.
+
+**What's different online**
+
+- **A password protects it.** Anyone who opens the link sees only a sign-in box.
+- **Your data is saved in MongoDB**, so it's the same on every device you sign in from:
+
+  | Collection | What's in it |
+  |---|---|
+  | `resumes` | Your resume file (download it again with "Download saved resume") and the text read from it |
+  | `profiles` | What the AI read from your resume, and your search keywords |
+  | `jobs` | Every job a search finds (one per job, updated on each search), with its AI score and cover letter |
+  | `applications` | Jobs you applied to and their status |
+  | `meta` | Which jobs your latest search scored, so the page shows them again |
+
+  Uploading a new resume replaces the old one. "Delete saved resume" removes the resume and profile but keeps your
+  jobs and applications. Import on the "My applications" tab accepts `data/applications.json` from the desktop version.
+- **There's no "Hourly matches" tab.** The hourly scan (`scan.py`) still runs on your computer with the desktop app.
+- **Resumes can be up to 4 MB** (Vercel's upload limit), which is plenty for any resume.
+
+**Deploy (about 5 minutes)**
+
+1. Push this folder to a GitHub repository. `.env` and `data/` are git-ignored, so your key and personal files
+   stay on your computer.
+2. In Vercel, choose **Add New > Project**, import the repository, and keep the default settings.
+   `vercel.json` already sets everything up.
+3. Before deploying, open **Environment Variables** and add:
+
+   | Name | Value |
+   |---|---|
+   | `APP_PASSWORD` | Your sign-in password, **at least 12 characters**. A long passphrase is best. |
+   | `MONGODB_URI` | Your MongoDB connection string (`mongodb+srv://user:password@cluster.../`). |
+   | `MONGODB_DB` | Optional, default `job_search_helper`. |
+   | `LLM_API_KEY` | Your AI key (same as in `.env`). |
+   | `LLM_BASE_URL`, `LLM_MODEL` | Only if you don't use Groq's defaults. |
+   | `LLM_BATCH_SIZE` | Optional, default 3. |
+   | `SESSION_SECRET` | Optional. Any long random text. Changing it signs out every browser. |
+
+4. In MongoDB Atlas, open **Network Access** and allow connections from anywhere (`0.0.0.0/0`). Vercel's servers
+   don't have fixed addresses, so a narrower list would block them. Your database user's password still protects it,
+   so use a strong one.
+5. Click **Deploy**, open the link, and sign in.
+
+If you change an environment variable later, redeploy so it takes effect. Changing `APP_PASSWORD` signs you out
+everywhere. Ollama doesn't work online, because Vercel can't reach your computer.
+
+**Try the web version on your computer first (optional):** install the [Vercel CLI](https://vercel.com/docs/cli) (`npm i -g vercel`),
+add `APP_PASSWORD` to your `.env`, and run `vercel dev`.
+
+**How it stays within Vercel's time limits:** the job-board search runs as 6 short requests in parallel, and the
+AI scores a few jobs per request. Each request is allowed up to 300 seconds (`maxDuration` in `vercel.json`),
+which is the limit on Vercel's free Hobby plan with its default settings.
 
 ## Tests
 

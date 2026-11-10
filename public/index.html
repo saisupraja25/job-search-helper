@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Job Search Helper</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%92%BC%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <!-- Sign in -->
+  <main id="login-view" class="narrow" hidden>
+    <h1>💼 Job Search Helper</h1>
+    <form id="login-form" class="card">
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <button type="submit" class="primary">Sign in</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </form>
+  </main>
+
+  <!-- Setup problem (e.g. APP_PASSWORD missing) -->
+  <main id="setup-view" class="narrow" hidden>
+    <h1>💼 Job Search Helper</h1>
+    <div class="card"><p class="error" id="setup-error"></p></div>
+  </main>
+
+  <!-- App -->
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <h1>💼 Job Search Helper</h1>
+      <span id="ai-status" class="pill"></span>
+      <button id="logout" class="ghost">Sign out</button>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button role="tab" id="tab-search" aria-selected="true" aria-controls="panel-search">🔎 Find jobs</button>
+      <button role="tab" id="tab-apps" aria-selected="false" aria-controls="panel-apps">📋 My applications <span id="apps-count"></span></button>
+    </nav>
+
+    <main>
+      <section id="panel-search" role="tabpanel">
+        <details class="card settings">
+          <summary>Settings</summary>
+          <div class="grid">
+            <label>Roles you want
+              <input id="roles" type="text" value="AI Data Engineer, Software Engineer, Data Engineer, Machine Learning Engineer">
+            </label>
+            <label class="check"><input id="include-remote" type="checkbox" checked> Also include remote jobs open to US candidates</label>
+            <label>How many jobs should the AI score? <output id="max-jobs-out">15</output>
+              <input id="max-jobs" type="range" min="3" max="45" step="3" value="15">
+              <small id="max-jobs-help"></small>
+            </label>
+            <label>Hide jobs scoring below <output id="min-score-out">50</output>
+              <input id="min-score" type="range" min="0" max="100" step="1" value="50">
+            </label>
+          </div>
+        </details>
+
+        <div class="card">
+          <h2>1. Upload your resume</h2>
+          <input id="resume-file" type="file" accept=".pdf,.docx,.txt">
+          <p class="muted">Your resume is saved in your MongoDB database so you don't have to upload it again, and its
+            text is sent to the AI provider set up for this app to be analyzed. "Delete saved resume" removes it.</p>
+          <div class="row">
+            <button id="analyze" class="primary" disabled>Analyze my resume</button>
+            <a id="download-resume" class="button ghost" href="/api/resume/file" hidden>Download saved resume</a>
+            <button id="forget" class="ghost" hidden>Delete saved resume</button>
+            <span id="resume-status" class="muted"></span>
+          </div>
+          <p id="resume-error" class="error" role="alert" hidden></p>
+        </div>
+
+        <div class="card" id="profile-card" hidden>
+          <h2>2. Your profile</h2>
+          <div class="profile">
+            <div>
+              <p><strong id="p-name"></strong>: <span id="p-headline"></span></p>
+              <p id="p-summary"></p>
+              <p><strong>Strengths:</strong> <span id="p-strengths"></span></p>
+            </div>
+            <div>
+              <p class="metric"><span id="p-years"></span><small id="p-seniority"></small></p>
+              <p><strong>Skills:</strong> <span id="p-skills"></span></p>
+            </div>
+          </div>
+          <label>Job titles to search for (comma separated, edit freely)
+            <input id="keywords" type="text">
+          </label>
+          <div class="row">
+            <button id="find" class="primary">Find matching jobs</button>
+          </div>
+          <div id="progress-wrap" hidden>
+            <progress id="progress" max="1" value="0"></progress>
+            <p id="progress-text" class="muted" aria-live="polite"></p>
+          </div>
+          <p id="search-error" class="error" role="alert" hidden></p>
+        </div>
+
+        <div class="card" id="results-card" hidden>
+          <div class="row spread">
+            <h2 id="results-title">3. Your best matches</h2>
+            <button id="csv" class="ghost">Download all results (CSV)</button>
+          </div>
+          <p id="results-caption" class="muted"></p>
+          <div id="results"></div>
+        </div>
+      </section>
+
+      <section id="panel-apps" role="tabpanel" hidden>
+        <div class="card">
+          <div class="row spread">
+            <h2>My applications</h2>
+            <div class="row">
+              <button id="export" class="ghost">Export</button>
+              <label class="ghost button">Import<input id="import" type="file" accept=".json,application/json" hidden></label>
+            </div>
+          </div>
+          <p class="muted">Saved in your MongoDB database, so they're the same on every device. Export downloads a
+            backup. Import also accepts the <code>data/applications.json</code> file from the desktop version.</p>
+          <p id="apps-msg" class="muted" role="status"></p>
+          <div id="apps"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

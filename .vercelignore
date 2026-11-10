@@ -1,0 +1,14 @@
+# Only the web version (api/, public/, jobhelper/) is deployed.
+.env
+.env.*
+!.env.example
+.venv/
+data/
+tests/
+.pytest_cache/
+.streamlit/
+__pycache__/
+*.pyc
+streamlit_app.py
+scan.py
+requirements-local.txt

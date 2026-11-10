@@ -1,6 +1,6 @@
 """Job Search Helper: upload your resume, find matching Houston / remote-US jobs, apply faster.
 
-Run with:  streamlit run app.py
+Run with:  streamlit run streamlit_app.py
 """
 from __future__ import annotations
 
