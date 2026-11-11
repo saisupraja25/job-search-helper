@@ -3,7 +3,7 @@
 Upload your resume and get a ranked list of matching jobs in **Houston, TX** (and optionally **remote US**),
 with an explanation of why you fit, what's missing, and a tailored cover letter for any job you choose.
 
-It runs on your own computer, in your web browser, or as a password-protected website on Vercel (see below). All AI features use **one API key** for any
+It runs on your own computer, in your web browser, or as an hourly agent on your Mac plus a password-protected website on Vercel (see below). All AI features use **one API key** for any
 free AI provider you choose.
 
 ## What it does
@@ -89,61 +89,83 @@ Stop it with `Ctrl+C` in the terminal.
 - If a company changes its careers system, that company is skipped automatically. You can update or add
   companies in `jobhelper/companies.py`.
 
-## Put it online with Vercel
+## The hourly agent and the website
 
-The web version lives in `api/` (a small Python server) and `public/` (the page). It reuses the same
-`jobhelper/` code, so search, scoring and cover letters work the same way as on your computer.
+There are two parts, and they share one MongoDB database:
 
-**What's different online**
+- **The hourly agent** (`agent.py`) runs on your Mac every hour. It reads your two master resumes from the
+  database, searches about 180 company job boards plus Hacker News, scores new jobs against **each** resume,
+  and saves everything to the database.
+- **The website** (`api/` and `public/`, hosted on Vercel) shows the jobs in the database and saves what you do:
+  mark a job applied (and upload the resume you sent), discard it, track the application, and draft cover letters.
+  It doesn't search for jobs itself.
 
-- **A password protects it.** Anyone who opens the link sees only a sign-in box.
-- **Your data is saved in MongoDB**, so it's the same on every device you sign in from:
+### How your data is stored
 
-  | Collection | What's in it |
-  |---|---|
-  | `resumes` | Your resume file (download it again with "Download saved resume") and the text read from it |
-  | `profiles` | What the AI read from your resume, and your search keywords |
-  | `jobs` | Every job a search finds (one per job, updated on each search), with its AI score and cover letter |
-  | `applications` | Jobs you applied to and their status |
-  | `meta` | Which jobs your latest search scored, so the page shows them again |
+Everything is in the `job_search_helper` database (the full description is at the top of `jobhelper/store.py`):
 
-  Uploading a new resume replaces the old one. "Delete saved resume" removes the resume and profile but keeps your
-  jobs and applications. Import on the "My applications" tab accepts `data/applications.json` from the desktop version.
-- **There's no "Hourly matches" tab.** The hourly scan (`scan.py`) still runs on your computer with the desktop app.
-- **Resumes can be up to 4 MB** (Vercel's upload limit), which is plenty for any resume.
+| Collection | What's in it |
+|---|---|
+| `masters` | Your two master resumes (`_id` "1" and "2"): the file, its text, its name, and what the AI read from it |
+| `jobs` | One document per job found: the posting, tags (Houston, energy, AI, data, startup), H-1B info, when it was first and last seen, the AI's score **for each resume**, the best score, the ranking, its status (`new`, `applied` or `discarded`), and cover letters |
+| `applications` | Jobs you applied to: status (Applied, Interview, Offer, Rejected, Withdrawn), dates, and details of the resume you sent |
+| `application_resumes` | The resume file you sent for each application, compressed |
+| `meta`, `agent_runs` | The agent's latest run and a 30-day history of runs, shown at the top of the website |
 
-**Deploy (about 5 minutes)**
+How things behave:
 
-1. Push this folder to a GitHub repository. `.env` and `data/` are git-ignored, so your key and personal files
-   stay on your computer.
+- **Scores are saved per resume version.** Each score is stored under a fingerprint of the resume's text. If you
+  replace a master resume, its jobs are scored again over the next few runs, and the old scores stop counting.
+- **Jobs that disappear from a careers site** (usually filled) are marked "no longer listed" and hidden by default.
+- **Discarded jobs stay discarded.** The agent keeps them in the database, so they never come back as new.
+- **Resume files are compressed without losing anything** before they're stored: PDFs have their internal data
+  repacked, Word files are re-zipped at maximum compression, and everything is then zlib-compressed. Downloads
+  give you the original file back. Typical PDF resumes shrink only about 5%, because they're already compressed
+  inside; text-heavy Word files shrink more. The website shows the real saving for each file.
+
+### Set up the agent on your Mac
+
+1. Add these to `.env` (see `.env.example`): `MONGODB_URI`, and your AI key (`LLM_API_KEY`, plus `LLM_BASE_URL` /
+   `LLM_MODEL` if you don't use Groq).
+2. Install the requirements: `pip install -r requirements-local.txt`.
+3. Optional, once: copy the desktop version's history into the database with `.venv/bin/python import_local.py`.
+   It copies `data/scan_history.json` and `data/applications.json`, and it's safe to run again.
+4. Start the hourly schedule: `./scripts/install_agent.sh`. It runs once straight away and then every hour while
+   your Mac is awake; a run missed during sleep happens when the Mac wakes. Its log is `logs/agent.log`.
+   Stop it with `./scripts/uninstall_agent.sh`. Run it by hand any time with `.venv/bin/python agent.py`.
+
+**How much AI it uses:** each run scores up to 15 new jobs per resume (about 10 requests for both resumes, more if
+the AI pauses for rate limits). That's about 240 requests a day, well inside Groq's free 1,000 a day. Each master
+resume is read by the AI only once, until you replace it.
+
+### Put the website on Vercel
+
+1. Push this folder to a GitHub repository. `.env`, `data/` and `logs/` are git-ignored, so your keys and personal
+   files stay on your computer.
 2. In Vercel, choose **Add New > Project**, import the repository, and keep the default settings.
    `vercel.json` already sets everything up.
 3. Before deploying, open **Environment Variables** and add:
 
    | Name | Value |
    |---|---|
-   | `APP_PASSWORD` | Your sign-in password, **at least 12 characters**. A long passphrase is best. |
-   | `MONGODB_URI` | Your MongoDB connection string (`mongodb+srv://user:password@cluster.../`). |
+   | `APP_PASSWORD` | Your sign-in password, **at least 12 characters** (the same one as in `.env`). |
+   | `MONGODB_URI` | Your MongoDB connection string. |
    | `MONGODB_DB` | Optional, default `job_search_helper`. |
-   | `LLM_API_KEY` | Your AI key (same as in `.env`). |
+   | `LLM_API_KEY` | Your AI key, only needed for cover letters on the website. |
    | `LLM_BASE_URL`, `LLM_MODEL` | Only if you don't use Groq's defaults. |
-   | `LLM_BATCH_SIZE` | Optional, default 3. |
    | `SESSION_SECRET` | Optional. Any long random text. Changing it signs out every browser. |
 
 4. In MongoDB Atlas, open **Network Access** and allow connections from anywhere (`0.0.0.0/0`). Vercel's servers
-   don't have fixed addresses, so a narrower list would block them. Your database user's password still protects it,
-   so use a strong one.
-5. Click **Deploy**, open the link, and sign in.
+   don't have fixed addresses, so a narrower list would block them. Your database user's password still protects
+   the data, so use a strong one.
+5. Click **Deploy**, open the link, and sign in. Upload your two master resumes on the **Master resumes** tab;
+   jobs appear after the agent's next run (or straight away for imported jobs, if one of them is `data/resume.pdf`).
 
 If you change an environment variable later, redeploy so it takes effect. Changing `APP_PASSWORD` signs you out
-everywhere. Ollama doesn't work online, because Vercel can't reach your computer.
+everywhere. The website accepts resume files up to 4 MB (Vercel's upload limit).
 
-**Try the web version on your computer first (optional):** install the [Vercel CLI](https://vercel.com/docs/cli) (`npm i -g vercel`),
-add `APP_PASSWORD` to your `.env`, and run `vercel dev`.
-
-**How it stays within Vercel's time limits:** the job-board search runs as 6 short requests in parallel, and the
-AI scores a few jobs per request. Each request is allowed up to 300 seconds (`maxDuration` in `vercel.json`),
-which is the limit on Vercel's free Hobby plan with its default settings.
+**Try the website on your computer first (optional):** install the [Vercel CLI](https://vercel.com/docs/cli)
+(`npm i -g vercel`) and run `vercel dev`.
 
 ## Tests
 

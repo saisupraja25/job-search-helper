@@ -12,3 +12,7 @@ __pycache__/
 streamlit_app.py
 scan.py
 requirements-local.txt
+agent.py
+import_local.py
+scripts/
+logs/

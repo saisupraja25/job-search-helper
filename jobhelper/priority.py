@@ -22,6 +22,19 @@ FOCUS = ("Top priority: Houston, Texas roles, especially at oil & gas / energy c
          "The candidate needs H-1B visa sponsorship: treat 'no sponsorship', US-citizen-only or security-clearance "
          "requirements as a disqualifying gap.")
 
+# Job titles every scan searches for, on top of the ones read from your resume(s).
+FOCUS_TITLES = [
+    "ai engineer", "llm", "genai", "gen ai", "generative ai", "applied ai", "ai/ml engineer",
+    "ai software engineer", "agentic", "ai developer", "forward deployed engineer", "ai data engineer",
+    "data engineer", "data platform", "analytics engineer", "etl developer", "big data",
+    "software engineer", "backend engineer", "software developer", "machine learning engineer", "ml engineer",
+]
+# Wider titles energy companies use; only kept for HOUSTON jobs so remote results don't fill with noise.
+HOUSTON_ONLY_TITLES = [
+    "data and analytics", "data analytics", "data architect", "data integration", "digital technology",
+    "automation engineer", "developer", "cloud engineer", "solutions engineer", "ai", "data scientist",
+]
+
 ENERGY_COMPANIES = {
     "chevron", "baker hughes", "shell", "conocophillips", "kbr", "enbridge", "williams", "fervo energy",
     "halliburton", "slb", "schlumberger", "exxonmobil", "bp", "occidental", "phillips 66", "eog resources",

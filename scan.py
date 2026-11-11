@@ -27,26 +27,14 @@ load_dotenv(ROOT / ".env")
 from jobhelper import llm as ai  # noqa: E402
 from jobhelper.filters import is_houston, keyword_overlap, normalize_keywords, title_ok  # noqa: E402
 from jobhelper.models import Job, ResumeProfile  # noqa: E402
-from jobhelper.priority import FOCUS, is_energy, priority_score, scan_order, tags_for  # noqa: E402
+from jobhelper.priority import (FOCUS, FOCUS_TITLES, HOUSTON_ONLY_TITLES, is_energy,  # noqa: E402
+                                priority_score, scan_order, tags_for)
 from jobhelper.resume import extract_text  # noqa: E402
 from jobhelper.sources import search_all  # noqa: E402
 from jobhelper.visa import visa_label  # noqa: E402
 
 DATA = ROOT / "data"
 DEFAULT_FOCUS = FOCUS
-FOCUS_TITLES = [
-    "ai engineer", "llm", "genai", "gen ai", "generative ai", "applied ai", "ai/ml engineer",
-    "ai software engineer", "agentic", "ai developer", "forward deployed engineer", "ai data engineer",
-    "data engineer", "data platform", "analytics engineer", "etl developer", "big data",
-    "software engineer", "backend engineer", "software developer", "machine learning engineer", "ml engineer",
-]
-# Wider titles energy companies use; only kept for HOUSTON jobs so remote results don't fill with noise.
-HOUSTON_ONLY_TITLES = [
-    "data and analytics", "data analytics", "data architect", "data integration", "digital technology",
-    "automation engineer", "developer", "cloud engineer", "solutions engineer", "ai", "data scientist",
-]
-
-
 def _load(path: Path, default):
     try:
         return json.loads(path.read_text())

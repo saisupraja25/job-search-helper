@@ -24,105 +24,93 @@
   <!-- Setup problem (e.g. APP_PASSWORD missing) -->
   <main id="setup-view" class="narrow" hidden>
     <h1>💼 Job Search Helper</h1>
-    <div class="card"><p class="error" id="setup-error"></p></div>
+    <div class="card">
+      <p class="error" id="setup-error"></p>
+      <p class="muted">The app stays locked until this is fixed. On Vercel, add the setting under Project Settings &gt;
+        Environment Variables, then redeploy. On your computer, add it to the <code>.env</code> file and restart.</p>
+    </div>
   </main>
 
   <!-- App -->
   <div id="app-view" hidden>
     <header class="topbar">
       <h1>💼 Job Search Helper</h1>
-      <span id="ai-status" class="pill"></span>
+      <span id="agent-pill" class="pill"></span>
       <button id="logout" class="ghost">Sign out</button>
     </header>
 
     <nav class="tabs" role="tablist">
-      <button role="tab" id="tab-search" aria-selected="true" aria-controls="panel-search">🔎 Find jobs</button>
-      <button role="tab" id="tab-apps" aria-selected="false" aria-controls="panel-apps">📋 My applications <span id="apps-count"></span></button>
+      <button role="tab" data-tab="jobs" aria-selected="true">🔎 Jobs <span id="count-new"></span></button>
+      <button role="tab" data-tab="applied" aria-selected="false">✅ Applied <span id="count-applied"></span></button>
+      <button role="tab" data-tab="discarded" aria-selected="false">🗑️ Discarded <span id="count-discarded"></span></button>
+      <button role="tab" data-tab="masters" aria-selected="false">📄 Master resumes</button>
     </nav>
 
     <main>
-      <section id="panel-search" role="tabpanel">
-        <details class="card settings">
-          <summary>Settings</summary>
-          <div class="grid">
-            <label>Roles you want
-              <input id="roles" type="text" value="AI Data Engineer, Software Engineer, Data Engineer, Machine Learning Engineer">
-            </label>
-            <label class="check"><input id="include-remote" type="checkbox" checked> Also include remote jobs open to US candidates</label>
-            <label>How many jobs should the AI score? <output id="max-jobs-out">15</output>
-              <input id="max-jobs" type="range" min="3" max="45" step="3" value="15">
-              <small id="max-jobs-help"></small>
-            </label>
-            <label>Hide jobs scoring below <output id="min-score-out">50</output>
-              <input id="min-score" type="range" min="0" max="100" step="1" value="50">
-            </label>
-          </div>
-        </details>
+      <!-- Jobs found by the hourly agent -->
+      <section id="panel-jobs" role="tabpanel">
+        <div id="no-masters" class="card notice" hidden>
+          <strong>Start here:</strong> upload your two master resumes on the
+          <button class="link" data-goto="masters">Master resumes</button> tab. The hourly agent on your Mac then
+          searches for jobs that fit them and the results appear here.
+        </div>
+        <div id="agent-card" class="card agent" hidden></div>
 
-        <div class="card">
-          <h2>1. Upload your resume</h2>
-          <input id="resume-file" type="file" accept=".pdf,.docx,.txt">
-          <p class="muted">Your resume is saved in your MongoDB database so you don't have to upload it again, and its
-            text is sent to the AI provider set up for this app to be analyzed. "Delete saved resume" removes it.</p>
-          <div class="row">
-            <button id="analyze" class="primary" disabled>Analyze my resume</button>
-            <a id="download-resume" class="button ghost" href="/api/resume/file" hidden>Download saved resume</a>
-            <button id="forget" class="ghost" hidden>Delete saved resume</button>
-            <span id="resume-status" class="muted"></span>
+        <div class="card filters">
+          <div class="filter-row">
+            <input id="f-q" type="search" placeholder="Search title, company or location" aria-label="Search jobs">
+            <label class="slider">Minimum fit <output id="f-min-out">55</output>
+              <input id="f-min" type="range" min="0" max="100" step="5" value="55">
+            </label>
           </div>
-          <p id="resume-error" class="error" role="alert" hidden></p>
+          <div class="filter-row checks">
+            <label class="check"><input type="checkbox" data-filter="houston"> Houston only</label>
+            <label class="check"><input type="checkbox" data-filter="energy"> Oil &amp; gas / energy</label>
+            <label class="check"><input type="checkbox" data-filter="sponsors"> Known H-1B sponsors</label>
+            <label class="check"><input type="checkbox" data-filter="startups"> Startups</label>
+            <label class="check"><input type="checkbox" data-filter="hide_closed" checked> Hide jobs no longer listed</label>
+          </div>
         </div>
 
-        <div class="card" id="profile-card" hidden>
-          <h2>2. Your profile</h2>
-          <div class="profile">
-            <div>
-              <p><strong id="p-name"></strong>: <span id="p-headline"></span></p>
-              <p id="p-summary"></p>
-              <p><strong>Strengths:</strong> <span id="p-strengths"></span></p>
-            </div>
-            <div>
-              <p class="metric"><span id="p-years"></span><small id="p-seniority"></small></p>
-              <p><strong>Skills:</strong> <span id="p-skills"></span></p>
-            </div>
-          </div>
-          <label>Job titles to search for (comma separated, edit freely)
-            <input id="keywords" type="text">
-          </label>
-          <div class="row">
-            <button id="find" class="primary">Find matching jobs</button>
-          </div>
-          <div id="progress-wrap" hidden>
-            <progress id="progress" max="1" value="0"></progress>
-            <p id="progress-text" class="muted" aria-live="polite"></p>
-          </div>
-          <p id="search-error" class="error" role="alert" hidden></p>
-        </div>
-
-        <div class="card" id="results-card" hidden>
-          <div class="row spread">
-            <h2 id="results-title">3. Your best matches</h2>
-            <button id="csv" class="ghost">Download all results (CSV)</button>
-          </div>
-          <p id="results-caption" class="muted"></p>
-          <div id="results"></div>
-        </div>
+        <p id="jobs-caption" class="muted"></p>
+        <div id="jobs-list"></div>
+        <div class="row center"><button id="jobs-more" class="ghost" hidden>Show more</button></div>
+        <p id="jobs-error" class="error" role="alert" hidden></p>
       </section>
 
-      <section id="panel-apps" role="tabpanel" hidden>
+      <!-- Applications -->
+      <section id="panel-applied" role="tabpanel" hidden>
         <div class="card">
           <div class="row spread">
-            <h2>My applications</h2>
+            <h2>Jobs you applied to</h2>
             <div class="row">
               <button id="export" class="ghost">Export</button>
               <label class="ghost button">Import<input id="import" type="file" accept=".json,application/json" hidden></label>
             </div>
           </div>
-          <p class="muted">Saved in your MongoDB database, so they're the same on every device. Export downloads a
-            backup. Import also accepts the <code>data/applications.json</code> file from the desktop version.</p>
+          <p class="muted">For each one, you can save the resume you sent. It's compressed without losing anything
+            before it's stored. Import accepts the <code>data/applications.json</code> file from the desktop version.</p>
           <p id="apps-msg" class="muted" role="status"></p>
           <div id="apps"></div>
         </div>
+      </section>
+
+      <!-- Discarded -->
+      <section id="panel-discarded" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Discarded jobs</h2>
+          <p class="muted">Jobs you set aside. The hourly agent won't bring them back to your list. Restore one to see it again.</p>
+          <div id="discarded-list"></div>
+          <div class="row center"><button id="discarded-more" class="ghost" hidden>Show more</button></div>
+        </div>
+      </section>
+
+      <!-- Master resumes -->
+      <section id="panel-masters" role="tabpanel" hidden>
+        <p class="muted">The hourly agent searches with the job titles from both resumes and scores every job against
+          each one, so you can see which resume to send. Uploading a new file replaces that slot's resume; jobs are then
+          scored again with it over the next few runs.</p>
+        <div id="masters" class="masters"></div>
       </section>
     </main>
   </div>

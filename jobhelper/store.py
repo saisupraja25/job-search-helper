@@ -1,53 +1,76 @@
-"""MongoDB storage for the web version: your resume, profile, every job found, AI scores and applications.
+"""MongoDB storage, shared by the hourly agent (agent.py, on your Mac) and the website (api/index.py, on Vercel).
 
-Collections (in the database named by MONGODB_DB, default "job_search_helper"):
-  resumes       one document (_id "me"): the original file, its type and size, and the text read from it
-  profiles      one document (_id "me"): what the AI read from your resume, and your search keywords
-  jobs          one document per job found (_id = job id, e.g. "greenhouse:acme:123"), with the AI's
-                score ("ai"), cover letter, and when it was first and last seen
-  applications  one document per job you applied to (_id = job id), with its status
-  meta          _id "last_search": which jobs your latest search scored
+Collections (database MONGODB_DB, default "job_search_helper"):
 
-This is a single-user app (one password), so the resume and profile are stored under the fixed id "me".
+  masters              Your two master resumes, _id "1" and "2": the file (compressed), its text, a label,
+                       and the profile the AI read from it.
+  jobs                 One document per job the agent found (_id = job id, e.g. "greenhouse:acme:123"):
+                         the posting (title, company, location, links, first 2,500 characters of the description)
+                         tags, visa       Houston / energy / AI / data / startup, and H-1B sponsorship
+                         first_seen_at    when the agent first found it
+                         last_seen_at     the last time it was still listed (older than the last run = filled)
+                         scores           the AI's score for each resume, keyed by that resume's fingerprint
+                                          (so replacing a resume gets it re-scored, and the old score stays apart)
+                         best, priority   best score among your current master resumes, and the ranking used
+                                          on the website (that score adjusted for your preferences)
+                         status           "new", "applied" or "discarded"
+                         cover_letters    AI drafts, keyed by resume fingerprint
+  applications         One document per job you applied to (_id = job id): status (Applied, Interview, ...),
+                       dates, and which resume file you used.
+  application_resumes  The resume file you applied with, compressed (_id = job id).
+  meta                 _id "agent": the latest hourly run's summary; _id "last_search": when it last searched.
+  agent_runs           One small summary per hourly run (history).
 """
 from __future__ import annotations
 
+import hashlib
 import os
-from datetime import date, datetime, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 
 from bson import Binary
-from pymongo import MongoClient, UpdateOne
+from pymongo import DESCENDING, MongoClient, UpdateOne
 
-ME = "me"
+from .compress import restore, shrink
+from .priority import priority_score
+
+SLOTS = ("1", "2")
 STATUSES = ["Applied", "Interview", "Offer", "Rejected", "Withdrawn"]
+JOB_STATES = ("new", "applied", "discarded")
 JOB_KEYS = ("id", "title", "company", "location", "url", "apply_url", "source", "remote", "description",
             "posted", "extra", "tags", "visa_label")
+LIST_FIELDS = {"description": 0, "cover_letters": 0}  # left out of the job list to keep it fast
+MAX_DESC_CHARS = 2500
 
 
 class StoreNotConfigured(RuntimeError):
     pass
 
 
-def _now() -> datetime:
+def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _clean(doc: dict | None) -> dict | None:
-    """Mongo document -> JSON-friendly dict (dates as ISO text, no binary data)."""
-    if doc is None:
-        return None
-    out = {}
-    for k, v in doc.items():
-        if isinstance(v, (bytes, Binary)):
-            continue
-        out[k] = v.isoformat() if isinstance(v, datetime) else v
-    return out
+def fingerprint(resume_text: str) -> str:
+    """Identifies one version of a resume; scores are saved under it."""
+    return hashlib.sha256(" ".join(resume_text.split()).encode()).hexdigest()[:16]
+
+
+def clean(doc):
+    """Mongo document -> JSON-friendly value (dates as ISO text, no binary data)."""
+    if isinstance(doc, dict):
+        return {k: clean(v) for k, v in doc.items() if not isinstance(v, (bytes, Binary))}
+    if isinstance(doc, list):
+        return [clean(v) for v in doc]
+    if isinstance(doc, datetime):
+        return (doc if doc.tzinfo else doc.replace(tzinfo=timezone.utc)).isoformat()
+    return doc
 
 
 class Store:
     def __init__(self, uri: str, db_name: str = "job_search_helper", client: MongoClient | None = None):
-        # One client per server instance; it reuses connections across requests.
-        self.client = client or MongoClient(uri, serverSelectionTimeoutMS=8000, connectTimeoutMS=8000,
+        # One client per process; it reuses connections across requests.
+        self.client = client or MongoClient(uri, serverSelectionTimeoutMS=10000, connectTimeoutMS=10000,
                                             maxPoolSize=10, appname="job-search-helper", tz_aware=True)
         self.db = self.client[db_name]
         self._indexed = False
@@ -56,99 +79,171 @@ class Store:
     def from_env(cls) -> "Store":
         uri = os.getenv("MONGODB_URI", "").strip()
         if not uri:
-            raise StoreNotConfigured("MONGODB_URI is not set. Add your MongoDB connection string in Vercel's "
-                                     "Environment Variables.")
+            raise StoreNotConfigured("MONGODB_URI is not set. Add your MongoDB connection string to the "
+                                     "environment variables (.env on your Mac, Environment Variables on Vercel).")
         return cls(uri, os.getenv("MONGODB_DB", "job_search_helper").strip() or "job_search_helper")
 
     def ensure_indexes(self) -> None:
         if self._indexed:
             return
+        self.db.jobs.create_index([("status", 1), ("priority", DESCENDING)])
         self.db.jobs.create_index("last_seen_at")
-        self.db.jobs.create_index("ai.score")
         self.db.applications.create_index("applied_on")
+        self.db.agent_runs.create_index("started_at")
         self._indexed = True
 
-    # ---- resume and profile -------------------------------------------------------------------
+    # ---- master resumes -----------------------------------------------------------------------
 
-    def save_resume(self, name: str, content_type: str, data: bytes, text: str) -> None:
-        """A new resume replaces the old one, and the profile read from the old one is removed."""
-        self.db.resumes.replace_one({"_id": ME}, {
-            "_id": ME, "name": name, "content_type": content_type or "application/octet-stream",
-            "size": len(data), "data": Binary(data), "text": text, "uploaded_at": _now(),
-        }, upsert=True)
-        self.db.profiles.delete_one({"_id": ME})
-        self.db.meta.delete_one({"_id": "last_search"})
+    def masters(self, with_text: bool = False) -> dict[str, dict]:
+        fields = {"data": 0} if with_text else {"data": 0, "text": 0}
+        return {d["_id"]: d for d in self.db.masters.find({}, fields)}
 
-    def resume(self) -> dict | None:
-        """Resume details and text, without the file itself."""
-        return self.db.resumes.find_one({"_id": ME}, {"data": 0})
+    def save_master(self, slot: str, label: str, name: str, content_type: str, data: bytes, text: str) -> dict:
+        """A new file replaces that slot's resume. The agent reads its profile on its next run."""
+        if slot not in SLOTS:
+            raise ValueError("Unknown resume slot.")
+        packed = shrink(name, data)
+        doc = {"_id": slot, "label": label or name, "name": name, "content_type": content_type,
+               "size": packed["original_size"], "stored_size": packed["stored_size"], "encoding": packed["encoding"],
+               "data": Binary(packed["stored"]), "text": text, "text_hash": fingerprint(text), "uploaded_at": now()}
+        old = self.db.masters.find_one({"_id": slot}, {"profile": 1, "profile_hash": 1, "analyzed_at": 1})
+        if old and old.get("profile_hash") == doc["text_hash"]:  # same resume again: keep its profile
+            doc.update(profile=old["profile"], profile_hash=old["profile_hash"], analyzed_at=old.get("analyzed_at"))
+        self.db.masters.replace_one({"_id": slot}, doc, upsert=True)
+        return doc
 
-    def resume_file(self) -> dict | None:
-        return self.db.resumes.find_one({"_id": ME})
+    def rename_master(self, slot: str, label: str) -> None:
+        self.db.masters.update_one({"_id": slot}, {"$set": {"label": label}})
 
-    def forget_resume(self) -> None:
-        self.db.resumes.delete_one({"_id": ME})
-        self.db.profiles.delete_one({"_id": ME})
-        self.db.meta.delete_one({"_id": "last_search"})
+    def master_file(self, slot: str) -> tuple[dict, bytes] | None:
+        doc = self.db.masters.find_one({"_id": slot})
+        return (doc, restore(bytes(doc["data"]), doc.get("encoding", "none"))) if doc else None
 
-    def save_profile(self, profile: dict, keywords: list[str], roles: str) -> None:
-        self.db.profiles.replace_one({"_id": ME}, {"_id": ME, "profile": profile, "keywords": keywords,
-                                                   "roles": roles, "analyzed_at": _now()}, upsert=True)
+    def delete_master(self, slot: str) -> None:
+        self.db.masters.delete_one({"_id": slot})
 
-    def profile(self) -> dict | None:
-        return self.db.profiles.find_one({"_id": ME})
+    def set_master_profile(self, slot: str, profile: dict, text_hash: str) -> None:
+        self.db.masters.update_one({"_id": slot}, {"$set": {"profile": profile, "profile_hash": text_hash,
+                                                            "analyzed_at": now()}})
 
-    def save_keywords(self, keywords: list[str]) -> None:
-        self.db.profiles.update_one({"_id": ME}, {"$set": {"keywords": keywords}})
+    # ---- jobs (written by the agent) ----------------------------------------------------------
 
-    # ---- jobs ---------------------------------------------------------------------------------
-
-    def upsert_jobs(self, jobs: list[dict]) -> None:
-        """Save jobs from a search. Keeps their score, cover letter and first-seen date."""
+    def upsert_found(self, jobs: list[dict], seen_at: datetime) -> int:
+        """Save jobs from a scan. New ones start as "new"; existing ones keep scores and status.
+        Returns how many were new."""
         if not jobs:
-            return
-        now = _now()
-        ops = [UpdateOne({"_id": j["id"]},
-                         {"$set": {**{k: j[k] for k in JOB_KEYS if k in j}, "last_seen_at": now},
-                          "$setOnInsert": {"first_seen_at": now}}, upsert=True)
-               for j in jobs]
-        self.db.jobs.bulk_write(ops, ordered=False)
+            return 0
+        ops = []
+        for j in jobs:
+            fields = {k: j[k] for k in JOB_KEYS if k in j}
+            fields["description"] = (fields.get("description") or "")[:MAX_DESC_CHARS]
+            fields["visa"] = (j.get("extra") or {}).get("visa", "unknown")
+            ops.append(UpdateOne({"_id": j["id"]}, {"$set": {**fields, "last_seen_at": seen_at},
+                                                    "$setOnInsert": {"first_seen_at": seen_at, "status": "new"}},
+                                 upsert=True))
+        return self.db.jobs.bulk_write(ops, ordered=False).upserted_count
 
-    def jobs_by_ids(self, ids: list[str]) -> dict[str, dict]:
-        return {d["_id"]: d for d in self.db.jobs.find({"_id": {"$in": list(ids)}})}
+    def jobs_by_ids(self, ids, fields: dict | None = None) -> dict[str, dict]:
+        return {d["_id"]: d for d in self.db.jobs.find({"_id": {"$in": list(ids)}}, fields)}
 
-    def save_scores(self, scores: dict[str, dict]) -> None:
-        if not scores:
-            return
-        now = _now()
-        self.db.jobs.bulk_write([UpdateOne({"_id": jid}, {"$set": {"ai": s, "scored_at": now}})
-                                 for jid, s in scores.items()], ordered=False)
+    def save_scores(self, resume_hash: str, scores: dict[str, dict]) -> None:
+        if scores:
+            at = now()
+            self.db.jobs.bulk_write([UpdateOne({"_id": jid}, {"$set": {f"scores.{resume_hash}": {**s, "scored_at": at}}})
+                                     for jid, s in scores.items()], ordered=False)
 
-    def save_letter(self, job_id: str, text: str) -> None:
-        self.db.jobs.update_one({"_id": job_id}, {"$set": {"cover_letter": text, "letter_at": _now()}})
+    def rerank(self, ids=None) -> int:
+        """Recompute each job's best score (among the current master resumes) and its ranking."""
+        current = {d["text_hash"]: slot for slot, d in self.masters().items()}
+        query = {"_id": {"$in": list(ids)}} if ids is not None else {}
+        fields = {"scores": 1, "title": 1, "description": 1, "company": 1, "location": 1, "extra": 1,
+                  "source": 1, "best": 1, "priority": 1}
+        ops = []
+        for d in self.db.jobs.find(query, fields):
+            options = [(s["score"], h) for h, s in (d.get("scores") or {}).items() if h in current]
+            if options:
+                score, h = max(options)
+                best = {"score": score, "slot": current[h], "hash": h}
+                prio = priority_score(d, score)
+            else:
+                best, prio = None, None
+            if best != d.get("best") or prio != d.get("priority"):
+                ops.append(UpdateOne({"_id": d["_id"]}, {"$set": {"best": best, "priority": prio}}))
+        for i in range(0, len(ops), 500):
+            self.db.jobs.bulk_write(ops[i:i + 500], ordered=False)
+        return len(ops)
 
-    def set_last_search(self, keywords: list[str], include_remote: bool, total_found: int, job_ids: list[str]) -> None:
-        self.db.meta.replace_one({"_id": "last_search"}, {
-            "_id": "last_search", "keywords": keywords, "include_remote": include_remote,
-            "total_found": total_found, "job_ids": job_ids, "searched_at": _now(),
-        }, upsert=True)
+    # ---- jobs (read and changed by the website) -----------------------------------------------
 
-    def last_search(self) -> dict | None:
-        return self.db.meta.find_one({"_id": "last_search"})
+    def list_jobs(self, state: str = "new", *, min_score: int = 0, tags_all: list[str] | None = None,
+                  sponsors_only: bool = False, open_since: datetime | None = None, text: str = "",
+                  skip: int = 0, limit: int = 100) -> tuple[list[dict], int]:
+        if state not in JOB_STATES:
+            raise ValueError("Unknown job list.")
+        q: dict = {"status": state, "visa": {"$ne": "no"}}
+        if state == "new":
+            q["best.score"] = {"$gte": min_score}
+        and_ = []
+        if tags_all:
+            and_.append({"tags": {"$all": tags_all}})
+        if sponsors_only:
+            and_.append({"tags": {"$in": ["Sponsors visa", "Sponsored H-1B before"]}})
+        if open_since:
+            q["last_seen_at"] = {"$gte": open_since}
+        if text.strip():
+            rx = {"$regex": re.escape(text.strip()[:80]), "$options": "i"}
+            and_.append({"$or": [{"title": rx}, {"company": rx}, {"location": rx}]})
+        if and_:
+            q["$and"] = and_
+        sort = [("priority", DESCENDING), ("first_seen_at", DESCENDING)] if state == "new" \
+            else [("status_at", DESCENDING)]
+        total = self.db.jobs.count_documents(q)
+        docs = list(self.db.jobs.find(q, LIST_FIELDS).sort(sort).skip(max(0, skip)).limit(max(1, min(limit, 200))))
+        return docs, total
+
+    def job(self, job_id: str) -> dict | None:
+        return self.db.jobs.find_one({"_id": job_id})
+
+    def counts(self) -> dict:
+        out = {s: self.db.jobs.count_documents({"status": s, "visa": {"$ne": "no"},
+                                                **({"best": {"$ne": None}} if s == "new" else {})})
+               for s in JOB_STATES}
+        out["unscored"] = self.db.jobs.count_documents({"status": "new", "visa": {"$ne": "no"},
+                                                        "best": None})
+        return out
+
+    def set_job_status(self, job_id: str, state: str) -> dict | None:
+        """Mark a job "applied", "discarded", or back to "new". Applying also adds it to your applications;
+        moving it back to "new" removes the application and the resume you attached."""
+        if state not in JOB_STATES:
+            raise ValueError("Unknown job status.")
+        job = self.db.jobs.find_one_and_update({"_id": job_id}, {"$set": {"status": state, "status_at": now()}},
+                                               projection={"description": 0})
+        if not job:
+            return None
+        if state == "applied":
+            self.mark_application({**job, "id": job_id}, "Applied")
+        else:
+            self.remove_application(job_id, reset_job=False)
+        return job
+
+    def save_letter(self, job_id: str, resume_hash: str, text: str) -> None:
+        self.db.jobs.update_one({"_id": job_id}, {"$set": {f"cover_letters.{resume_hash}": text}})
 
     # ---- applications -------------------------------------------------------------------------
 
     def applications(self) -> dict[str, dict]:
-        return {d.pop("_id"): _clean(d) for d in self.db.applications.find()}
+        return {d.pop("_id"): clean(d) for d in self.db.applications.find()}
 
     def mark_application(self, job: dict, status: str = "Applied") -> None:
         if status not in STATUSES:
             raise ValueError(f"Unknown status {status!r}")
         today = date.today().isoformat()
+        best = job.get("best") or {}
         self.db.applications.update_one({"_id": job["id"]}, {
             "$set": {"title": job.get("title", ""), "company": job.get("company", ""),
                      "location": job.get("location", ""), "url": job.get("apply_url") or job.get("url", ""),
-                     "status": status, "updated_on": today},
+                     "status": status, "updated_on": today, "fit": best.get("score")},
             "$setOnInsert": {"applied_on": today},
         }, upsert=True)
 
@@ -159,13 +254,36 @@ class Store:
                                                                       "updated_on": date.today().isoformat()}})
         return r.matched_count == 1
 
-    def remove_application(self, job_id: str) -> None:
+    def remove_application(self, job_id: str, reset_job: bool = True) -> None:
         self.db.applications.delete_one({"_id": job_id})
+        self.db.application_resumes.delete_one({"_id": job_id})
+        if reset_job:
+            self.db.jobs.update_one({"_id": job_id, "status": "applied"}, {"$set": {"status": "new", "status_at": now()}})
+
+    def attach_resume(self, job_id: str, name: str, content_type: str, data: bytes) -> dict | None:
+        """Save (compressed) the resume you applied with. Returns the size details, or None if no such application."""
+        if not self.db.applications.find_one({"_id": job_id}, {"_id": 1}):
+            return None
+        packed = shrink(name, data)
+        info = {"name": name, "content_type": content_type, "original_size": packed["original_size"],
+                "stored_size": packed["stored_size"], "uploaded_at": now()}
+        self.db.application_resumes.replace_one({"_id": job_id}, {
+            "_id": job_id, **info, "encoding": packed["encoding"], "data": Binary(packed["stored"])}, upsert=True)
+        self.db.applications.update_one({"_id": job_id}, {"$set": {"resume": info}})
+        return info
+
+    def application_resume(self, job_id: str) -> tuple[dict, bytes] | None:
+        doc = self.db.application_resumes.find_one({"_id": job_id})
+        return (doc, restore(bytes(doc["data"]), doc.get("encoding", "none"))) if doc else None
+
+    def delete_application_resume(self, job_id: str) -> None:
+        self.db.application_resumes.delete_one({"_id": job_id})
+        self.db.applications.update_one({"_id": job_id}, {"$unset": {"resume": ""}})
 
     def import_applications(self, apps: dict[str, dict]) -> int:
         """Add applications from an exported file (same shape as data/applications.json). Returns how many."""
         today = date.today().isoformat()
-        ops = []
+        ops, ids = [], []
         for jid, a in apps.items():
             if not isinstance(jid, str) or not jid or not isinstance(a, dict) or not a.get("title"):
                 continue
@@ -176,33 +294,26 @@ class Store:
             if a.get("note"):
                 doc["note"] = str(a["note"])
             ops.append(UpdateOne({"_id": jid}, {"$set": doc}, upsert=True))
+            ids.append(jid)
         if ops:
             self.db.applications.bulk_write(ops, ordered=False)
+            self.db.jobs.update_many({"_id": {"$in": ids}}, {"$set": {"status": "applied", "status_at": now()}})
         return len(ops)
 
-    # ---- everything the page shows on load ----------------------------------------------------
+    # ---- agent runs ---------------------------------------------------------------------------
 
-    def snapshot(self) -> dict:
-        resume = self.resume()
-        prof = self.profile()
-        last = self.last_search()
-        jobs, scores, letters = {}, {}, {}
-        if last:
-            for jid, d in self.jobs_by_ids(last.get("job_ids", [])).items():
-                d = _clean(d)
-                d.pop("_id", None)
-                if d.get("ai"):
-                    scores[jid] = d.pop("ai")
-                if d.get("cover_letter"):
-                    letters[jid] = d.pop("cover_letter")
-                jobs[jid] = d
-        return {
-            "resume": {"name": resume["name"], "size": resume.get("size", 0),
-                       "uploaded_at": _clean(resume)["uploaded_at"]} if resume else None,
-            "profile": prof["profile"] if prof else None,
-            "keywords": prof.get("keywords", []) if prof else [],
-            "last_search": {k: v for k, v in _clean(last).items() if k not in ("_id", "job_ids")} if last else None,
-            "jobs": jobs, "scores": scores, "letters": letters,
-            "applications": self.applications(),
-            "saved_jobs": self.db.jobs.estimated_document_count(),
-        }
+    def save_run(self, summary: dict) -> None:
+        self.db.meta.replace_one({"_id": "agent"}, {"_id": "agent", **summary}, upsert=True)
+        self.db.agent_runs.insert_one(dict(summary))
+        old = now() - timedelta(days=30)
+        self.db.agent_runs.delete_many({"started_at": {"$lt": old}})
+
+    def last_run(self) -> dict | None:
+        return self.db.meta.find_one({"_id": "agent"})
+
+    def mark_searched(self, at: datetime) -> None:
+        self.db.meta.replace_one({"_id": "last_search"}, {"_id": "last_search", "at": at}, upsert=True)
+
+    def last_searched(self) -> datetime | None:
+        doc = self.db.meta.find_one({"_id": "last_search"})
+        return doc["at"] if doc else None
