@@ -45,6 +45,14 @@ def test_location_ok_respects_remote_toggle():
     assert not location_ok("San Francisco, CA", include_remote=True)
 
 
+def test_location_ok_supports_any_and_user_selected_locations():
+    assert location_ok("London, UK", False, locations=[])
+    assert location_ok("Austin, TX", False, locations=["Austin, TX"])
+    assert location_ok("Remote", False, remote_flag=True, country="Canada", locations=["Canada"])
+    assert not location_ok("Toronto, Canada", True, locations=["Austin, TX"])
+    assert location_ok("Houston, TX", False)  # legacy desktop search behavior
+
+
 def test_title_matching():
     kws = DEFAULT_KEYWORDS
     assert title_ok("Senior Data Engineer", kws)

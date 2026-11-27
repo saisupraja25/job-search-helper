@@ -1,10 +1,11 @@
 # Job Search Helper
 
-Upload your resume and get a ranked list of matching jobs in **Houston, TX** (and optionally **remote US**),
+Upload your resume and get a ranked list of matching jobs for locations you choose (or all locations),
 with an explanation of why you fit, what's missing, and a tailored cover letter for any job you choose.
 
-It runs on your own computer, in your web browser, or as an hourly agent on your Mac plus a password-protected website on Vercel (see below). All AI features use **one API key** for any
-free AI provider you choose.
+Use the local Streamlit app or the password-protected website on Vercel. The web dashboard supports
+user-selected locations and a daily GitHub Actions scan with high-fit job alerts. The local Streamlit search
+keeps its Houston and remote-US defaults.
 
 ## What it does
 
@@ -15,9 +16,9 @@ free AI provider you choose.
      Enbridge, Williams, AIG). It uses each site's own Houston location filter.
    - **About 70 companies' job boards** on Greenhouse, Lever and Ashby (mostly remote-US tech roles, plus a few in Houston).
    - The full list is in `jobhelper/companies.py`, and you can add more there.
-3. **Filters** to the Houston area (including Spring, The Woodlands, Sugar Land, Katy and more) and, if you want,
-   remote jobs open to US candidates. Region-locked remote jobs like "Remote - Seattle" are left out.
-4. **Ranks** jobs with AI: a 0-100 fit score, reasons, gaps, and a resume tip. Houston jobs are scored first.
+3. **Web version:** searches your selected locations (or all locations if you leave the list blank) and lets
+   you filter saved postings by their posted-date range.
+4. **Ranks** jobs with AI: a 0-100 fit score, reasons, gaps, and a resume tip, based on your uploaded resume.
 5. **Writes a cover letter** for any job with one click, using only facts from your resume.
 6. **Tracks your applications** (Applied → Interview → Offer) on the "My applications" tab.
 
@@ -89,16 +90,16 @@ Stop it with `Ctrl+C` in the terminal.
 - If a company changes its careers system, that company is skipped automatically. You can update or add
   companies in `jobhelper/companies.py`.
 
-## The hourly agent and the website
+## The scheduled scanner and the website
 
 There are two parts, and they share one MongoDB database:
 
-- **The hourly agent** (`agent.py`) runs on your Mac every hour. It reads your two master resumes from the
-  database, searches about 180 company job boards plus Hacker News, scores new jobs against **each** resume,
-  and saves everything to the database.
+- **The scheduled scanner** (`agent.py`) runs daily at 8:00 AM America/Chicago via GitHub Actions. It reads
+  your master resumes and saved location preferences from MongoDB, searches the configured company job boards
+  plus Hacker News, scores new jobs against **each** resume, and saves the results.
 - **The website** (`api/` and `public/`, hosted on Vercel) shows the jobs in the database and saves what you do:
-  mark a job applied (and upload the resume you sent), discard it, track the application, and draft cover letters.
-  It doesn't search for jobs itself.
+  set scan locations, filter by posted-date range, review new high-fit alerts, mark jobs applied (and upload the
+  resume you sent), discard jobs, track applications, and draft cover letters. It doesn't submit applications.
 
 ### How your data is stored
 
@@ -110,33 +111,41 @@ Everything is in the `job_search_helper` database (the full description is at th
 | `jobs` | One document per job found: the posting, tags (Houston, energy, AI, data, startup), H-1B info, when it was first and last seen, the AI's score **for each resume**, the best score, the ranking, its status (`new`, `applied` or `discarded`), and cover letters |
 | `applications` | Jobs you applied to: status (Applied, Interview, Offer, Rejected, Withdrawn), dates, and details of the resume you sent |
 | `application_resumes` | The resume file you sent for each application, compressed |
-| `meta`, `agent_runs` | The agent's latest run and a 30-day history of runs, shown at the top of the website |
+| `meta`, `agent_runs` | Search locations, the agent's latest run, and a 30-day history of runs |
 
 How things behave:
 
 - **Scores are saved per resume version.** Each score is stored under a fingerprint of the resume's text. If you
   replace a master resume, its jobs are scored again over the next few runs, and the old scores stop counting.
 - **Jobs that disappear from a careers site** (usually filled) are marked "no longer listed" and hidden by default.
+- **Changing search locations** only applies the new location scope to the next scan. Jobs outside the last
+  scanned scope aren't incorrectly marked closed.
+- **Dashboard alerts** show new postings scoring 70 or higher in the latest scan. Alerts appear when you open
+  the dashboard; they are not email or phone notifications.
 - **Discarded jobs stay discarded.** The agent keeps them in the database, so they never come back as new.
 - **Resume files are compressed without losing anything** before they're stored: PDFs have their internal data
   repacked, Word files are re-zipped at maximum compression, and everything is then zlib-compressed. Downloads
   give you the original file back. Typical PDF resumes shrink only about 5%, because they're already compressed
   inside; text-heavy Word files shrink more. The website shows the real saving for each file.
 
-### Set up the agent on your Mac
+### Enable the daily cloud scan
 
-1. Add these to `.env` (see `.env.example`): `MONGODB_URI`, and your AI key (`LLM_API_KEY`, plus `LLM_BASE_URL` /
-   `LLM_MODEL` if you don't use Groq).
-2. Install the requirements: `pip install -r requirements-local.txt`.
-3. Optional, once: copy the desktop version's history into the database with `.venv/bin/python import_local.py`.
-   It copies `data/scan_history.json` and `data/applications.json`, and it's safe to run again.
-4. Start the hourly schedule: `./scripts/install_agent.sh`. It runs once straight away and then every hour while
-   your Mac is awake; a run missed during sleep happens when the Mac wakes. Its log is `logs/agent.log`.
-   Stop it with `./scripts/uninstall_agent.sh`. Run it by hand any time with `.venv/bin/python agent.py`.
+The GitHub Actions workflow runs at 8:00 AM Central Time, adjusting for daylight saving time. In the GitHub
+repository, open **Settings > Secrets and variables > Actions** and add:
 
-**How much AI it uses:** each run scores up to 15 new jobs per resume (about 10 requests for both resumes, more if
-the AI pauses for rate limits). That's about 240 requests a day, well inside Groq's free 1,000 a day. Each master
-resume is read by the AI only once, until you replace it.
+| Secret | Value |
+|---|---|
+| `MONGODB_URI` | The same MongoDB connection string configured in Vercel |
+| `LLM_API_KEY` | Your AI provider key |
+| `MONGODB_DB` | Optional; defaults to `job_search_helper` |
+| `LLM_BASE_URL`, `LLM_MODEL` | Optional; only for a non-default AI provider |
+
+Make sure GitHub Actions is enabled for the repository. In the website's **Scheduled search locations** section,
+enter one city, region, or country per line; leave it blank to search all locations. Save changes. Use
+**Actions > Daily job scan > Run workflow** to test a scan immediately. GitHub scheduled workflows can start a
+few minutes late, so the scan checks the Central Time window before running.
+
+The scanner scores up to 15 new jobs per resume each run. Each resume is analyzed once per resume version.
 
 ### Put the website on Vercel
 
@@ -158,8 +167,8 @@ resume is read by the AI only once, until you replace it.
 4. In MongoDB Atlas, open **Network Access** and allow connections from anywhere (`0.0.0.0/0`). Vercel's servers
    don't have fixed addresses, so a narrower list would block them. Your database user's password still protects
    the data, so use a strong one.
-5. Click **Deploy**, open the link, and sign in. Upload your two master resumes on the **Master resumes** tab;
-   jobs appear after the agent's next run (or straight away for imported jobs, if one of them is `data/resume.pdf`).
+5. Click **Deploy**, open the link, and sign in. Upload your master resumes on the **Master resumes** tab, then
+   configure search locations. New jobs appear after the next scheduled scan or after you run the GitHub Action.
 
 If you change an environment variable later, redeploy so it takes effect. Changing `APP_PASSWORD` signs you out
 everywhere. The website accepts resume files up to 4 MB (Vercel's upload limit).

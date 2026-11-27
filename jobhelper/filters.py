@@ -67,7 +67,24 @@ def is_remote_us(location: str, remote_flag: bool = False, country: str = "") ->
     return True  # plain "Remote" with no country given
 
 
-def location_ok(location: str, include_remote: bool, remote_flag: bool = False, country: str = "") -> bool:
+def location_ok(
+    location: str,
+    include_remote: bool,
+    remote_flag: bool = False,
+    country: str = "",
+    locations: list[str] | None = None,
+) -> bool:
+    if locations is not None:
+        if not locations:
+            return True
+        text = f"{location or ''} {country or ''}"
+        if remote_flag:
+            text += " Remote"
+        text = re.sub(r"\s+", " ", text).casefold()
+        return any(
+            re.sub(r"\s+", " ", target.strip()).casefold() in text
+            for target in locations if target.strip()
+        )
     if is_houston(location):
         return True
     return include_remote and is_remote_us(location, remote_flag, country)

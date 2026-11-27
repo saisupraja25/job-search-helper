@@ -35,14 +35,17 @@ def _get_json(url: str, params: dict | None = None):
 # ---- Greenhouse ----------------------------------------------------------------------------
 
 
-def fetch_greenhouse(slug: str, keywords: list[str], include_remote: bool) -> list[Job]:
+def fetch_greenhouse(
+    slug: str, keywords: list[str], include_remote: bool, locations: list[str] | None = None
+) -> list[Job]:
     data = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs")
     if not data or "jobs" not in data:
         return []
     jobs = []
     for j in data["jobs"]:
         loc = (j.get("location") or {}).get("name", "")
-        if not (title_ok(j.get("title", ""), keywords) and location_ok(loc, include_remote)):
+        if not (title_ok(j.get("title", ""), keywords) and
+                location_ok(loc, include_remote, locations=locations)):
             continue
         jobs.append(
             Job(
@@ -69,7 +72,9 @@ def fetch_greenhouse(slug: str, keywords: list[str], include_remote: bool) -> li
 # ---- Lever ---------------------------------------------------------------------------------
 
 
-def fetch_lever(slug: str, keywords: list[str], include_remote: bool) -> list[Job]:
+def fetch_lever(
+    slug: str, keywords: list[str], include_remote: bool, locations: list[str] | None = None
+) -> list[Job]:
     data = _get_json(f"https://api.lever.co/v0/postings/{slug}", {"mode": "json"})
     if not isinstance(data, list):
         return []
@@ -81,7 +86,8 @@ def fetch_lever(slug: str, keywords: list[str], include_remote: bool) -> list[Jo
         remote = (j.get("workplaceType") or "").lower() == "remote"
         if not title_ok(j.get("text", ""), keywords):
             continue
-        if not location_ok(loc, include_remote, remote_flag=remote, country=j.get("country", "") if remote else ""):
+        if not location_ok(loc, include_remote, remote_flag=remote,
+                           country=j.get("country", "") if remote else "", locations=locations):
             continue
         desc = "\n\n".join(
             p for p in [j.get("descriptionPlain", ""), *[
@@ -109,7 +115,9 @@ def fetch_lever(slug: str, keywords: list[str], include_remote: bool) -> list[Jo
 # ---- Ashby ---------------------------------------------------------------------------------
 
 
-def fetch_ashby(slug: str, keywords: list[str], include_remote: bool) -> list[Job]:
+def fetch_ashby(
+    slug: str, keywords: list[str], include_remote: bool, locations: list[str] | None = None
+) -> list[Job]:
     data = _get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
     if not data or not data.get("jobs"):
         return []
@@ -122,7 +130,7 @@ def fetch_ashby(slug: str, keywords: list[str], include_remote: bool) -> list[Jo
         wt = (j.get("workplaceType") or "").lower()
         remote = wt == "remote" or (not wt and bool(j.get("isRemote")))
         country = ((j.get("address") or {}).get("postalAddress") or {}).get("addressCountry", "") if remote else ""
-        if not location_ok(loc, include_remote, remote_flag=remote, country=country):
+        if not location_ok(loc, include_remote, remote_flag=remote, country=country, locations=locations):
             continue
         jobs.append(
             Job(
@@ -186,23 +194,46 @@ def houston_facet(facets) -> tuple[str, list[str]] | None:
     return best, by_param[best]
 
 
-def fetch_workday(entry: tuple, keywords: list[str], include_remote: bool) -> list[Job]:
-    """All Houston-area openings at one employer's Workday careers site, filtered by job title.
-    (These are mostly on-site employers, so remote roles aren't searched here.)"""
+def location_facet(facets, locations: list[str]) -> tuple[str, list[str]] | None:
+    """Find Workday location facet values matching any requested city, region, or country."""
+    terms = {
+        term
+        for location in locations
+        for term in (location.strip().lower(), location.split(",", 1)[0].strip().lower())
+        if term
+    }
+    by_param: dict[str, list[str]] = {}
+    counts: dict[str, int] = {}
+    for param, desc, vid, count in _walk_facets(facets):
+        description = desc.strip().lower()
+        if "location" in param.lower() and vid and any(term in description for term in terms):
+            by_param.setdefault(param, []).append(vid)
+            counts[param] = counts.get(param, 0) + count
+    if not by_param:
+        return None
+    best = max(by_param, key=lambda prm: counts[prm])
+    return best, by_param[best]
+
+
+def fetch_workday(
+    entry: tuple, keywords: list[str], include_remote: bool, locations: list[str] | None = None
+) -> list[Job]:
+    """Fetch title-matching Workday postings, narrowing by matching location facets when available."""
     tenant, server, site, company = entry
     base = f"https://{tenant}.{server}.myworkdayjobs.com"
     api = f"{base}/wday/cxs/{tenant}/{site}"
     first = _post_json(f"{api}/jobs", {"limit": 1, "offset": 0, "searchText": "", "appliedFacets": {}})
-    facet = houston_facet((first or {}).get("facets"))
-    if not facet:
+    facet = houston_facet((first or {}).get("facets")) if locations is None \
+        else location_facet((first or {}).get("facets"), locations)
+    if locations is None and not facet:
         log.info("%s: no Houston location on its careers site", company)
         return []
-    param, ids = facet
+    applied_facets = {facet[0]: facet[1]} if facet else {}
     candidates: dict[str, dict] = {}
     offset, total = 0, None
     while offset < WORKDAY_MAX_JOBS and (total is None or offset < total):
         data = _post_json(f"{api}/jobs", {"limit": WORKDAY_PAGE, "offset": offset, "searchText": "",
-                                          "appliedFacets": {param: ids}})
+                                          "appliedFacets": applied_facets})
         postings = (data or {}).get("jobPostings") or []
         if total is None:
             total = (data or {}).get("total") or 0
@@ -219,11 +250,12 @@ def fetch_workday(entry: tuple, keywords: list[str], include_remote: bool) -> li
         if not info:
             continue
         locs = [info.get("location") or ""] + list(info.get("additionalLocations") or [])
-        locs.sort(key=lambda l: not is_houston(l))  # Houston first
         loc = " / ".join(l for l in locs if l)
         remote = "remote" in (info.get("remoteType") or "").lower() or "remote" in loc.lower()
-        if not is_houston(loc):
+        if locations is None and not is_houston(loc):
             loc = f"Houston area, TX / {loc}"  # matched the site's Houston filter (e.g. "TX Houston - Tower")
+        if not location_ok(loc, include_remote, remote_flag=remote, locations=locations):
+            continue
         url = info.get("externalUrl") or f"{base}/{site}{path}"
         jobs.append(
             Job(
@@ -248,7 +280,12 @@ HN_API = "https://hn.algolia.com/api/v1"
 URL_RE = re.compile(r"https?://[^\s|<>\"]+")
 
 
-def fetch_hn(keywords: list[str], include_remote: bool, threads: int = 2) -> list[Job]:
+def fetch_hn(
+    keywords: list[str],
+    include_remote: bool,
+    threads: int = 2,
+    locations: list[str] | None = None,
+) -> list[Job]:
     """Startup job posts from the latest monthly "Ask HN: Who is hiring?" threads, via the public
     Hacker News search API. Posts start with a header like "Company | Role | Location | VISA | link"."""
     hits = _get_json(f"{HN_API}/search_by_date", {"tags": "story,author_whoishiring", "hitsPerPage": 6})
@@ -266,10 +303,23 @@ def fetch_hn(keywords: list[str], include_remote: bool, threads: int = 2) -> lis
             if not roles:
                 continue
             remote_parts = [x for x in parts[1:] if re.search(r"\bremote\b", x, re.I)]
-            houston = is_houston(header)
-            if not (houston or (include_remote and any(is_remote_us(x) for x in remote_parts))):
+            if locations is None:
+                matched_location = is_houston(header) or (
+                    include_remote and any(is_remote_us(x) for x in remote_parts)
+                )
+            else:
+                matched_location = location_ok(
+                    header, include_remote, remote_flag=bool(remote_parts), locations=locations
+                )
+            if not matched_location:
                 continue
-            loc_parts = [x for x in parts[1:] if is_houston(x) or re.search(r"\b(remote|onsite|on-site|hybrid)\b", x, re.I)]
+            loc_parts = [x for x in parts[1:] if is_houston(x) or re.search(
+                r"\b(remote|onsite|on-site|hybrid)\b", x, re.I
+            )]
+            if locations:
+                loc_parts = [x for x in parts[1:] if any(
+                    target.casefold() in x.casefold() for target in locations
+                )]
             links = URL_RE.findall(header)
             post_url = f"https://news.ycombinator.com/item?id={c['id']}"
             jobs.append(Job(
@@ -292,10 +342,10 @@ def fetch_hn(keywords: list[str], include_remote: bool, threads: int = 2) -> lis
 
 
 def _dedupe(jobs: list[Job]) -> list[Job]:
-    seen: dict[tuple[str, str], Job] = {}
+    seen: dict[tuple[str, str, str], Job] = {}
     for j in jobs:
-        key = (j.company.lower().strip(), j.title.lower().strip())
-        # Same title at the same company in several cities: keep the one with the fuller description
+        key = (j.company.lower().strip(), j.title.lower().strip(), j.location.lower().strip())
+        # Duplicate board entries collapse, but distinct locations remain separate openings.
         if key not in seen or len(j.description) > len(seen[key].description):
             seen[key] = j
     return list(seen.values())
@@ -308,18 +358,25 @@ def _tasks() -> list[tuple]:
         + [(fetch_greenhouse, s, s) for s in companies.GREENHOUSE]
         + [(fetch_lever, s, s) for s in companies.LEVER]
         + [(fetch_ashby, s, s) for s in companies.ASHBY]
-        + [(lambda _arg, kw, rem: fetch_hn(kw, rem), None, "Hacker News Who is hiring")]
+        + [(lambda _arg, kw, rem, loc=None: fetch_hn(kw, rem, locations=loc),
+            None, "Hacker News Who is hiring")]
     )
 
 
-def _run(tasks: list[tuple], keywords: list[str], include_remote: bool,
-         progress: Callable[[float, str], None] | None = None) -> list[Job]:
+def _run(
+    tasks: list[tuple],
+    keywords: list[str],
+    include_remote: bool,
+    progress: Callable[[float, str], None] | None = None,
+    locations: list[str] | None = None,
+) -> list[Job]:
     found: list[Job] = []
 
     def run(task):
         fn, arg, _name = task
         try:
-            return fn(arg, keywords, include_remote)
+            return fn(arg, keywords, include_remote) if locations is None \
+                else fn(arg, keywords, include_remote, locations)
         except Exception:  # one broken board must never stop the whole search
             log.exception("Failed to fetch %s board %s", getattr(fn, "__name__", "?"), _name)
             return []
@@ -345,13 +402,20 @@ def search_all(
     keywords: list[str],
     include_remote: bool = True,
     progress: Callable[[float, str], None] | None = None,
+    locations: list[str] | None = None,
 ) -> list[Job]:
-    return _enrich(_dedupe(_run(_tasks(), keywords, include_remote, progress)))
+    return _enrich(_dedupe(_run(_tasks(), keywords, include_remote, progress, locations)))
 
 
-def search_part(keywords: list[str], include_remote: bool, part: int, parts: int) -> list[Job]:
+def search_part(
+    keywords: list[str],
+    include_remote: bool,
+    part: int,
+    parts: int,
+    locations: list[str] | None = None,
+) -> list[Job]:
     """One slice of the boards (every `parts`-th one, so slow Workday sites are spread out), so a search
     can run as several short requests. The caller merges the slices and removes duplicates."""
     if not 0 <= part < parts:
         raise ValueError("part out of range")
-    return _enrich(_run(_tasks()[part::parts], keywords, include_remote))
+    return _enrich(_run(_tasks()[part::parts], keywords, include_remote, locations=locations))

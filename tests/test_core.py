@@ -53,6 +53,20 @@ def test_greenhouse_filters_and_fetches_descriptions(monkeypatch):
     assert jobs[0].description == "Use Python" and jobs[0].posted == "2026-10-01"
 
 
+def test_greenhouse_filters_to_requested_location(monkeypatch):
+    def fake_get(url, params=None):
+        if url.endswith("/jobs"):
+            return {"jobs": [
+                {"id": 1, "title": "Data Engineer", "location": {"name": "Austin, TX"}, "absolute_url": "https://x/1"},
+                {"id": 2, "title": "Data Engineer", "location": {"name": "London, UK"}, "absolute_url": "https://x/2"},
+            ]}
+        return {"content": "Python"}
+
+    monkeypatch.setattr(sources, "_get_json", fake_get)
+    jobs = sources.fetch_greenhouse("acme", ["data engineer"], True, ["Austin, TX"])
+    assert [j.location for j in jobs] == ["Austin, TX"]
+
+
 def test_search_all_survives_broken_board(monkeypatch):
     monkeypatch.setattr(sources.companies, "GREENHOUSE", ["ok", "boom"])
     monkeypatch.setattr(sources.companies, "LEVER", [])
@@ -61,7 +75,7 @@ def test_search_all_survives_broken_board(monkeypatch):
     def fake_gh(slug, kw, rem):
         if slug == "boom":
             raise RuntimeError("bad board")
-        return _jobs(2) + [Job(id="dup", title="Data Engineer", company="C", location="", url="", apply_url="",
+        return _jobs(2) + [Job(id="dup", title="Data Engineer", company="C", location="Houston, TX", url="", apply_url="",
                                source="x", description="")]
 
     monkeypatch.setattr(sources.companies, "WORKDAY", [])  # keep this test offline
@@ -71,6 +85,12 @@ def test_search_all_survives_broken_board(monkeypatch):
     jobs = sources.search_all(["data engineer"])
     assert len(jobs) == 1  # same company+title deduped, keeping the one with a description
     assert jobs[0].description
+
+
+def test_dedupe_keeps_same_role_at_different_locations():
+    austin, london = _jobs(2)
+    austin.location, london.location = "Austin, TX", "London, UK"
+    assert len(sources._dedupe([austin, london])) == 2
 
 
 # ---- tracker -------------------------------------------------------------------------------
@@ -123,3 +143,11 @@ def test_workday_uses_houston_location_filter(monkeypatch):
     assert [j.id for j in jobs] == ["workday:acme:R1"]
     assert jobs[0].apply_url.endswith("/apply") and jobs[0].description == "Python"
     assert "Houston" in jobs[0].location
+
+
+def test_workday_location_facet_matches_requested_city():
+    facets = [{"facetParameter": "locations", "values": [
+        {"descriptor": "Austin", "id": "aus", "count": 10},
+        {"descriptor": "London", "id": "lon", "count": 20},
+    ]}]
+    assert sources.location_facet(facets, ["Austin, TX"]) == ("locations", ["aus"])

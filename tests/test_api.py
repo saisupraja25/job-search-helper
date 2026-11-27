@@ -118,9 +118,10 @@ def test_short_password_refused(client, monkeypatch):
 def test_endpoints_need_login(client):
     for path in ("/api/jobs/status", "/api/masters", "/api/masters/label", "/api/masters/delete",
                  "/api/cover-letter", "/api/applications", "/api/applications/resume",
-                 "/api/applications/resume/delete"):
+                 "/api/applications/resume/delete", "/api/search-settings"):
         assert client.post(path, json={}).status_code == 401, path
-    for path in ("/api/data", "/api/jobs", "/api/masters/file", "/api/applications/resume", "/api/cover-letter"):
+    for path in ("/api/data", "/api/jobs", "/api/search-settings", "/api/notifications",
+                 "/api/masters/file", "/api/applications/resume", "/api/cover-letter"):
         assert client.get(path).status_code == 401, path
 
 
@@ -142,6 +143,34 @@ def test_missing_database_setting(client, monkeypatch):
     monkeypatch.setattr(web, "_store", None)
     assert "MONGODB_URI" in client.get("/api/status").json()["db_problem"]
     assert client.get("/api/data").status_code == 503
+
+
+def test_search_location_preferences(client, store):
+    login(client)
+    assert client.get("/api/search-settings").json() == {"locations": []}
+    out = client.post("/api/search-settings", json={
+        "locations": [" Austin, TX ", "austin, tx", "London, UK"]
+    })
+    assert out.status_code == 200
+    assert out.json()["locations"] == ["Austin, TX", "London, UK"]
+    assert client.get("/api/data").json()["search_settings"]["locations"] == ["Austin, TX", "London, UK"]
+    assert client.post("/api/search-settings", json={"locations": "Austin"}).status_code == 400
+
+
+def test_jobs_filter_by_posted_date(client, store):
+    login(client)
+    store.db.jobs.insert_many([
+        {"_id": "j:austin", "status": "new", "visa": "unknown", "location": "Austin, TX",
+         "posted": "2026-11-20", "best": {"score": 80}, "first_seen_at": store.last_searched()},
+        {"_id": "j:london", "status": "new", "visa": "unknown", "location": "London, UK",
+         "posted": "2026-11-05", "best": {"score": 75}},
+        {"_id": "j:unknown", "status": "new", "visa": "unknown", "location": "Austin, TX",
+         "best": {"score": 90}},
+    ])
+    out = client.get("/api/jobs?state=new&min=0&posted_after=2026-11-10&posted_before=2026-11-30").json()
+    assert out["total"] == 1 and out["jobs"][0]["id"] == "j:austin"
+    assert client.get("/api/jobs?posted_after=not-a-date").status_code == 400
+    assert client.get("/api/jobs?posted_after=2026-11-30&posted_before=2026-11-10").status_code == 400
 
 
 # ---- compression ---------------------------------------------------------------------------
@@ -182,7 +211,7 @@ def test_agent_scores_each_job_against_both_resumes(client, store, fake_ai, monk
     login(client)
     upload_masters(client)
     jobs = [job(1), job(2), job(3, extra={"visa": "no", "h1b_history": 0})]
-    monkeypatch.setattr(agent, "search_all", lambda kw, remote: jobs)
+    monkeypatch.setattr(agent, "search_all", lambda kw, remote, locations=None: jobs)
 
     s = agent.run(store, llm(), per_resume=10)
     assert s["found"] == 3 and s["new_jobs"] == 3 and s["scored"] == {"1": 2, "2": 2}
@@ -191,6 +220,9 @@ def test_agent_scores_each_job_against_both_resumes(client, store, fake_ai, monk
     assert len(doc["scores"]) == 2 and doc["best"] == {"score": 85, "slot": "1", "hash": fingerprint(RESUME_A.decode())}
     assert doc["priority"] > 85 and doc["status"] == "new"
     assert "scores" not in store.job("greenhouse:acme:3")  # rules out sponsorship: never scored
+    store.db.jobs.update_one({"_id": "greenhouse:acme:2"}, {"$set": {"best.score": 65}})
+    alerts = client.get("/api/notifications").json()
+    assert alerts["total"] == 1 and alerts["jobs"][0]["best"]["score"] == 85
 
     # A second run doesn't score or read the resumes again.
     s = agent.run(store, llm())
@@ -206,16 +238,34 @@ def test_agent_scores_each_job_against_both_resumes(client, store, fake_ai, monk
     assert client.get("/api/jobs?state=new&min=90").json()["total"] == 0
     assert client.get("/api/jobs?state=new&q=engineer%202").json()["total"] == 1
     assert client.get("/api/jobs?state=new&startups=1").json()["total"] == 0
+    assert client.get("/api/notifications").json()["total"] == 0
     counts = client.get("/api/data").json()["counts"]
     assert counts["new"] == 2 and counts["unscored"] == 0
+
+
+def test_agent_uses_saved_locations_for_search_and_results(client, store, fake_ai, monkeypatch):
+    login(client)
+    upload_masters(client)
+    store.save_search_settings(["Austin, TX"])
+    captured = {}
+    austin_job = job(1, location="Austin, TX")
+
+    def fake_search(keywords, include_remote, locations=None):
+        captured["locations"] = locations
+        return [austin_job]
+
+    monkeypatch.setattr(agent, "search_all", fake_search)
+    agent.run(store, llm())
+    assert captured["locations"] == ["Austin, TX"]
+    assert client.get("/api/jobs?state=new&min=0").json()["total"] == 1
 
 
 def test_filled_jobs_are_marked_closed(client, store, fake_ai, monkeypatch):
     login(client)
     upload_masters(client)
-    monkeypatch.setattr(agent, "search_all", lambda kw, remote: [job(1), job(2)])
+    monkeypatch.setattr(agent, "search_all", lambda kw, remote, locations=None: [job(1), job(2)])
     agent.run(store, llm())
-    monkeypatch.setattr(agent, "search_all", lambda kw, remote: [job(1)])  # job 2 was filled
+    monkeypatch.setattr(agent, "search_all", lambda kw, remote, locations=None: [job(1)])  # job 2 was filled
     agent.run(store, llm())
     jobs = {j["id"]: j for j in client.get("/api/jobs?state=new").json()["jobs"]}
     assert jobs["greenhouse:acme:2"]["closed"] is True and jobs["greenhouse:acme:1"]["closed"] is False
@@ -225,7 +275,7 @@ def test_filled_jobs_are_marked_closed(client, store, fake_ai, monkeypatch):
 def test_replacing_a_resume_rescores_and_reranks(client, store, fake_ai, monkeypatch):
     login(client)
     upload_masters(client)
-    monkeypatch.setattr(agent, "search_all", lambda kw, remote: [job(1)])
+    monkeypatch.setattr(agent, "search_all", lambda kw, remote, locations=None: [job(1)])
     agent.run(store, llm())
     assert store.job("greenhouse:acme:1")["best"]["slot"] == "1"
     client.post("/api/masters/delete", json={"slot": "1"})  # the better resume is gone: ranking follows at once
@@ -239,7 +289,7 @@ def test_agent_failure_is_saved(store, monkeypatch, fake_ai):
     store.save_master("1", "A", "a.txt", "text/plain", RESUME_A, RESUME_A.decode())
     monkeypatch.setattr(agent.Store, "from_env", classmethod(lambda cls: store))
 
-    def boom(*a):
+    def boom(*a, **kwargs):
         raise RuntimeError("boards down")
     monkeypatch.setattr(agent, "search_all", boom)
     monkeypatch.setattr("sys.argv", ["agent.py"])
@@ -266,7 +316,7 @@ def test_master_resume_upload_download_rename(client, store):
 def test_apply_with_resume_discard_and_restore(client, store, fake_ai, monkeypatch):
     login(client)
     upload_masters(client)
-    monkeypatch.setattr(agent, "search_all", lambda kw, remote: [job(1), job(2)])
+    monkeypatch.setattr(agent, "search_all", lambda kw, remote, locations=None: [job(1), job(2)])
     agent.run(store, llm())
 
     # Applied, with the resume used (compressed in the database, original on download).
@@ -302,7 +352,7 @@ def test_apply_with_resume_discard_and_restore(client, store, fake_ai, monkeypat
 def test_cover_letter_saved_per_resume(client, store, fake_ai, monkeypatch):
     login(client)
     upload_masters(client)
-    monkeypatch.setattr(agent, "search_all", lambda kw, remote: [job(1)])
+    monkeypatch.setattr(agent, "search_all", lambda kw, remote, locations=None: [job(1)])
     r = client.post("/api/cover-letter", json={"job_id": "greenhouse:acme:1", "slot": "1"})
     assert r.status_code == 400 and "hasn't been read" in r.json()["error"]  # agent hasn't read the resume yet
     agent.run(store, llm())

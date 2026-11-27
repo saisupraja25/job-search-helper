@@ -1,8 +1,8 @@
 """Web API for the Vercel version of Job Search Helper: the website you see.
 
-The hourly agent (agent.py, on your Mac) finds and scores jobs and saves them to MongoDB. This API reads them
-from the same database for the page in public/, and saves what you do there: your master resumes, jobs you
-mark applied or discard, application statuses, and the resume you applied with (compressed).
+The scheduled agent (agent.py, run by GitHub Actions) finds and scores jobs and saves them to MongoDB. This API
+reads them from the same database for the page in public/, and saves what you do there: your master resumes,
+search locations, jobs you mark applied or discard, application statuses, and the resume you applied with.
 See jobhelper/store.py for how everything is stored.
 
 Everything except /api/status and /api/login needs the password in the APP_PASSWORD environment variable.
@@ -19,6 +19,7 @@ import mimetypes
 import os
 import sys
 import time
+from datetime import date
 from functools import wraps
 from pathlib import Path
 from urllib.parse import quote
@@ -171,9 +172,9 @@ def get_llm() -> ai.LLM:
     global _llm
     if _llm is None:
         _llm = ai.LLM(
-            base_url=os.getenv("LLM_BASE_URL", ai.PRESETS["groq"][0]).strip(),
+            base_url=(os.getenv("LLM_BASE_URL") or ai.PRESETS["groq"][0]).strip(),
             api_key=os.getenv("LLM_API_KEY", "").strip(),
-            model=os.getenv("LLM_MODEL", ai.PRESETS["groq"][1]).strip(),
+            model=(os.getenv("LLM_MODEL") or ai.PRESETS["groq"][1]).strip(),
             batch_size=max(1, int(os.getenv("LLM_BATCH_SIZE", "3") or 3)),
         )
     return _llm
@@ -211,6 +212,15 @@ def _int(value, default: int, lo: int, hi: int) -> int:
         return max(lo, min(hi, int(value)))
     except (TypeError, ValueError):
         return default
+
+
+def _iso_date(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError as e:
+        raise BadRequest("Dates must use YYYY-MM-DD format.") from e
 
 
 def _slot(value) -> str:
@@ -299,14 +309,14 @@ async def logout(request: Request):
 
 @protected
 async def data(request: Request):
-    """Master resumes, the agent's latest run, job counts and applications."""
+    """Master resumes, the agent's latest run, search locations, job counts and applications."""
     def build():
         store = get_store()
         run = store.last_run()
         return {"masters": [_master_summary(m) for _, m in sorted(store.masters().items())],
                 "last_run": clean({k: v for k, v in run.items() if k != "_id"}) if run else None,
                 "last_searched": clean(store.last_searched()), "counts": store.counts(),
-                "applications": store.applications()}
+                "applications": store.applications(), "search_settings": store.search_settings()}
     return JSONResponse(await run_in_threadpool(build))
 
 
@@ -321,12 +331,60 @@ async def jobs(request: Request):
     def build():
         store = get_store()
         last_search = store.last_searched()
+        settings = store.search_settings()
+        same_scope = settings["locations"] == store.last_search_locations()
+        active_search = last_search if same_scope else None
+        posted_after = _iso_date(q.get("posted_after"))
+        posted_before = _iso_date(q.get("posted_before"))
+        if posted_after and posted_before and posted_after > posted_before:
+            raise BadRequest("The start date must be on or before the end date.")
         docs, total = store.list_jobs(
             state, min_score=_int(q.get("min"), 0, 0, 100),
             tags_all=[tag for key, tag in TAG_FILTERS.items() if _flag(request, key)],
             sponsors_only=_flag(request, "sponsors"),
-            open_since=last_search if _flag(request, "hide_closed") and last_search else None,
-            text=q.get("q", ""), skip=_int(q.get("skip"), 0, 0, 100000), limit=PAGE_SIZE)
+            open_since=active_search if _flag(request, "hide_closed") else None,
+            text=q.get("q", ""), locations=settings["locations"] if state == "new" else None,
+            posted_after=posted_after, posted_before=posted_before,
+            skip=_int(q.get("skip"), 0, 0, 100000), limit=PAGE_SIZE)
+        masters = store.masters()
+        return {"jobs": [_job_view(d, masters, active_search) for d in docs], "total": total}
+    return JSONResponse(await run_in_threadpool(build))
+
+
+@protected
+async def search_settings(request: Request):
+    store = get_store()
+    if request.method == "GET":
+        return JSONResponse(await run_in_threadpool(store.search_settings))
+
+    body = await _json(request)
+    locations = body.get("locations")
+    if not isinstance(locations, list) or len(locations) > 20:
+        raise BadRequest("Provide up to 20 locations as a list of strings.")
+    normalized = []
+    seen = set()
+    for location in locations:
+        if not isinstance(location, str):
+            raise BadRequest("Each location must be text.")
+        location = " ".join(location.split())
+        if len(location) > 100:
+            raise BadRequest("Each location must be 100 characters or fewer.")
+        if location and location.casefold() not in seen:
+            normalized.append(location)
+            seen.add(location.casefold())
+    return JSONResponse(await run_in_threadpool(store.save_search_settings, normalized))
+
+
+@protected
+async def notifications(request: Request):
+    """New, high-fit postings found in the most recent scan."""
+    def build():
+        store = get_store()
+        last_search = store.last_searched()
+        settings = store.search_settings()
+        if not last_search or settings["locations"] != store.last_search_locations():
+            return {"jobs": [], "total": 0}
+        docs, total = store.high_fit_new_jobs(last_search, locations=settings["locations"])
         masters = store.masters()
         return {"jobs": [_job_view(d, masters, last_search) for d in docs], "total": total}
     return JSONResponse(await run_in_threadpool(build))
@@ -407,7 +465,7 @@ async def cover_letter(request: Request):
     if not m:
         raise BadRequest("That master resume isn't uploaded.")
     if not m.get("profile"):
-        raise BadRequest("This resume hasn't been read by the hourly agent yet. Please try after its next run.")
+        raise BadRequest("This resume hasn't been read by the scheduled agent yet. Please try after its next run.")
     found = await run_in_threadpool(store.job, jid)
     if not found:
         raise NotFound("That job isn't saved anymore.")
@@ -494,6 +552,8 @@ app = Starlette(routes=[
     Route("/api/logout", logout, methods=["POST"]),
     Route("/api/data", data, methods=["GET"]),
     Route("/api/jobs", jobs, methods=["GET"]),
+    Route("/api/search-settings", search_settings, methods=["GET", "POST"]),
+    Route("/api/notifications", notifications, methods=["GET"]),
     Route("/api/jobs/status", job_status, methods=["POST"]),
     Route("/api/masters", upload_master, methods=["POST"]),
     Route("/api/masters/label", rename_master, methods=["POST"]),

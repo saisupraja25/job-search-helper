@@ -1,4 +1,4 @@
-"""MongoDB storage, shared by the hourly agent (agent.py, on your Mac) and the website (api/index.py, on Vercel).
+"""MongoDB storage, shared by the scheduled agent (agent.py) and website (api/index.py, on Vercel).
 
 Collections (database MONGODB_DB, default "job_search_helper"):
 
@@ -18,7 +18,7 @@ Collections (database MONGODB_DB, default "job_search_helper"):
   applications         One document per job you applied to (_id = job id): status (Applied, Interview, ...),
                        dates, and which resume file you used.
   application_resumes  The resume file you applied with, compressed (_id = job id).
-  meta                 _id "agent": the latest hourly run's summary; _id "last_search": when it last searched.
+  meta                 search locations, the latest agent run's summary, and when/where it last searched.
   agent_runs           One small summary per hourly run (history).
 """
 from __future__ import annotations
@@ -149,7 +149,9 @@ class Store:
     def save_scores(self, resume_hash: str, scores: dict[str, dict]) -> None:
         if scores:
             at = now()
-            self.db.jobs.bulk_write([UpdateOne({"_id": jid}, {"$set": {f"scores.{resume_hash}": {**s, "scored_at": at}}})
+            self.db.jobs.bulk_write([UpdateOne({"_id": jid}, {"$set": {
+                f"scores.{resume_hash}": {**s, "scored_at": at}, "last_scored_at": at,
+            }})
                                      for jid, s in scores.items()], ordered=False)
 
     def rerank(self, ids=None) -> int:
@@ -175,9 +177,21 @@ class Store:
 
     # ---- jobs (read and changed by the website) -----------------------------------------------
 
-    def list_jobs(self, state: str = "new", *, min_score: int = 0, tags_all: list[str] | None = None,
-                  sponsors_only: bool = False, open_since: datetime | None = None, text: str = "",
-                  skip: int = 0, limit: int = 100) -> tuple[list[dict], int]:
+    def list_jobs(
+        self,
+        state: str = "new",
+        *,
+        min_score: int = 0,
+        tags_all: list[str] | None = None,
+        sponsors_only: bool = False,
+        open_since: datetime | None = None,
+        text: str = "",
+        locations: list[str] | None = None,
+        posted_after: str | None = None,
+        posted_before: str | None = None,
+        skip: int = 0,
+        limit: int = 100,
+    ) -> tuple[list[dict], int]:
         if state not in JOB_STATES:
             raise ValueError("Unknown job list.")
         q: dict = {"status": state, "visa": {"$ne": "no"}}
@@ -190,6 +204,18 @@ class Store:
             and_.append({"tags": {"$in": ["Sponsors visa", "Sponsored H-1B before"]}})
         if open_since:
             q["last_seen_at"] = {"$gte": open_since}
+        if locations:
+            and_.append({"$or": [
+                {"location": {"$regex": re.escape(location), "$options": "i"}}
+                for location in locations
+            ]})
+        if posted_after or posted_before:
+            posted: dict = {}
+            if posted_after:
+                posted["$gte"] = posted_after
+            if posted_before:
+                posted["$lte"] = posted_before
+            q["posted"] = posted
         if text.strip():
             rx = {"$regex": re.escape(text.strip()[:80]), "$options": "i"}
             and_.append({"$or": [{"title": rx}, {"company": rx}, {"location": rx}]})
@@ -199,6 +225,38 @@ class Store:
             else [("status_at", DESCENDING)]
         total = self.db.jobs.count_documents(q)
         docs = list(self.db.jobs.find(q, LIST_FIELDS).sort(sort).skip(max(0, skip)).limit(max(1, min(limit, 200))))
+        return docs, total
+
+    def search_settings(self) -> dict:
+        doc = self.db.meta.find_one({"_id": "search_settings"}) or {}
+        return {"locations": doc.get("locations") or []}
+
+    def save_search_settings(self, locations: list[str]) -> dict:
+        settings = {"_id": "search_settings", "locations": locations}
+        self.db.meta.replace_one({"_id": "search_settings"}, settings, upsert=True)
+        return {"locations": locations}
+
+    def high_fit_new_jobs(
+        self, since: datetime, *, min_score: int = 70, locations: list[str] | None = None, limit: int = 10
+    ) -> tuple[list[dict], int]:
+        query: dict = {
+            "status": "new",
+            "visa": {"$ne": "no"},
+            "best.score": {"$gte": min_score},
+            "$or": [
+                {"first_seen_at": {"$gte": since}},
+                {"last_scored_at": {"$gte": since}},
+            ],
+        }
+        if locations:
+            query["$and"] = [{"$or": [
+                {"location": {"$regex": re.escape(location), "$options": "i"}}
+                for location in locations
+            ]}]
+        total = self.db.jobs.count_documents(query)
+        docs = list(self.db.jobs.find(query, LIST_FIELDS).sort(
+            [("priority", DESCENDING), ("first_seen_at", DESCENDING)]
+        ).limit(max(1, min(limit, 50))))
         return docs, total
 
     def job(self, job_id: str) -> dict | None:
@@ -311,9 +369,17 @@ class Store:
     def last_run(self) -> dict | None:
         return self.db.meta.find_one({"_id": "agent"})
 
-    def mark_searched(self, at: datetime) -> None:
-        self.db.meta.replace_one({"_id": "last_search"}, {"_id": "last_search", "at": at}, upsert=True)
+    def mark_searched(self, at: datetime, locations: list[str] | None = None) -> None:
+        self.db.meta.replace_one(
+            {"_id": "last_search"},
+            {"_id": "last_search", "at": at, "locations": locations or []},
+            upsert=True,
+        )
 
     def last_searched(self) -> datetime | None:
         doc = self.db.meta.find_one({"_id": "last_search"})
         return doc["at"] if doc else None
+
+    def last_search_locations(self) -> list[str]:
+        doc = self.db.meta.find_one({"_id": "last_search"})
+        return (doc or {}).get("locations") or []

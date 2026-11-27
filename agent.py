@@ -1,13 +1,14 @@
-"""Hourly job agent: searches the job boards for your two master resumes and saves everything to MongoDB.
+"""Scheduled job agent: searches the job boards for your master resumes and saves everything to MongoDB.
 
-Runs on your Mac (installed with scripts/install_agent.sh, which runs it every hour), or by hand:
-    .venv/bin/python agent.py                 # one run
-    .venv/bin/python agent.py --per-resume 30 # score more new jobs this run
+Run by hand with:
+    python agent.py                 # one run
+    python agent.py --per-resume 30 # score more new jobs this run
 
 Each run:
   1. Reads your master resumes from the database (upload them on the website). A resume that's new or
      changed is read by the AI once, and its profile is saved.
-  2. Searches about 180 company job boards plus Hacker News, using the job titles from both resumes.
+  2. Searches configured company job boards plus Hacker News, using the job titles from both resumes and the
+     saved location settings.
   3. Saves every matching job (new ones as "new"; jobs you applied to or discarded keep their status), and
      notes which are still listed, so filled jobs can be hidden.
   4. Has the AI score up to --per-resume new jobs against EACH resume (best candidates first), and saves
@@ -42,9 +43,9 @@ log = logging.getLogger("agent")
 
 def make_llm() -> ai.LLM:
     return ai.LLM(
-        base_url=os.getenv("LLM_BASE_URL", ai.PRESETS["groq"][0]).strip(),
+        base_url=(os.getenv("LLM_BASE_URL") or ai.PRESETS["groq"][0]).strip(),
         api_key=os.getenv("LLM_API_KEY", "").strip(),
-        model=os.getenv("LLM_MODEL", ai.PRESETS["groq"][1]).strip(),
+        model=(os.getenv("LLM_MODEL") or ai.PRESETS["groq"][1]).strip(),
         batch_size=max(1, int(os.getenv("LLM_BATCH_SIZE", "3") or 3)),
     )
 
@@ -89,10 +90,14 @@ def run(store: Store, llm: ai.LLM, per_resume: int = 15, include_remote: bool = 
     for p in profiles.values():
         keywords += p.search_keywords
     core = normalize_keywords(keywords + FOCUS_TITLES)
+    locations = store.search_settings()["locations"]
+    search_keywords = normalize_keywords(
+        core + (HOUSTON_ONLY_TITLES if any(is_houston(location) for location in locations) else [])
+    )
 
     # 2-3. Search and save.
-    found = search_all(normalize_keywords(core + HOUSTON_ONLY_TITLES), include_remote)
-    found = [j for j in found if is_houston(j.location) or title_ok(j.title, core)]
+    found = search_all(search_keywords, include_remote, locations=locations)
+    found = [j for j in found if title_ok(j.title, search_keywords)]
     docs = []
     for j in found:
         d = j.to_dict()
@@ -101,7 +106,7 @@ def run(store: Store, llm: ai.LLM, per_resume: int = 15, include_remote: bool = 
         docs.append(d)
     summary["found"] = len(found)
     summary["new_jobs"] = store.upsert_found(docs, started)
-    store.mark_searched(started)  # jobs not seen since this moment are no longer listed
+    store.mark_searched(started, locations)  # jobs outside this location scope aren't marked closed
     log.info("Found %d matching jobs (%d new)", len(found), summary["new_jobs"])
 
     # 4. Score new jobs against each resume, best candidates first.

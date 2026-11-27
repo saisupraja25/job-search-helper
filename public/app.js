@@ -1,4 +1,4 @@
-// Job Search Helper: the website. The hourly agent on your Mac finds and scores jobs and saves them to
+// Job Search Helper: the website. The scheduled agent finds and scores jobs and saves them to
 // MongoDB; this page shows them and saves what you do (applied, discarded, statuses, resumes) to the same
 // database. Only the filter settings are kept in this browser.
 "use strict";
@@ -13,6 +13,7 @@ let info = {};        // /api/data: masters, last_run, last_searched, counts, ap
 const lists = { new: { jobs: [], total: 0 }, discarded: { jobs: [], total: 0 } };
 const picked = {};    // job id -> resume slot whose details are shown
 let tab = "jobs";
+let settingsLoaded = false;
 
 // ---- helpers ---------------------------------------------------------------------------------
 
@@ -98,8 +99,10 @@ async function boot() {
 async function refreshInfo() {
   info = await api("/api/data");
   renderHeader();
+  renderSearchSettings();
   renderMasters();
   renderApps();
+  await refreshNotifications();
 }
 
 function selectTab(name) {
@@ -121,14 +124,14 @@ function renderHeader() {
   const run = info.last_run;
   const pill = $("agent-pill");
   pill.classList.toggle("bad", Boolean(run && (run.failed || (run.errors || []).length)));
-  pill.textContent = run ? `Last scan ${when(run.finished_at || run.started_at)}` : "Hourly agent hasn't run yet";
+  pill.textContent = run ? `Last scan ${when(run.finished_at || run.started_at)}` : "Scheduled scan hasn't run yet";
   $("no-masters").hidden = (info.masters || []).length > 0;
 
   const card = $("agent-card");
   if (!run) {
     card.hidden = false;
-    card.replaceChildren(el("p", {}, el("strong", {}, "The hourly agent hasn't run yet. "),
-      "Install it on your Mac with ", el("code", {}, "scripts/install_agent.sh"), " (see README)."));
+    card.replaceChildren(el("p", {}, el("strong", {}, "The scheduled scan hasn't run yet. "),
+      "The scheduled scan runs daily at 8:00 AM America/Chicago via GitHub Actions."));
     return;
   }
   const scored = Object.entries(run.scored || {}).map(([slot, n]) => `${n} for ${masterLabel(slot)}`).join(", ");
@@ -144,6 +147,61 @@ function renderHeader() {
   card.replaceChildren(...lines);
 }
 
+function renderSearchSettings() {
+  if (settingsLoaded) return;
+  const settings = info.search_settings || {};
+  $("scan-locations").value = (settings.locations || []).join("\n");
+  settingsLoaded = true;
+}
+
+async function saveSearchSettings() {
+  const button = $("save-search-settings");
+  const message = $("search-settings-msg");
+  button.disabled = true;
+  message.textContent = "Saving...";
+  try {
+    const locations = $("scan-locations").value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    info.search_settings = await api("/api/search-settings", { body: { locations } });
+    settingsLoaded = true;
+    message.textContent = "Saved. The next scheduled scan will use these locations.";
+    await loadJobs("new");
+    await refreshNotifications();
+  } catch (e) {
+    message.textContent = e.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function refreshNotifications() {
+  const card = $("new-alerts");
+  if (!card) return;
+  try {
+    const out = await api("/api/notifications");
+    if (!out.total) {
+      card.hidden = true;
+      card.replaceChildren();
+      return;
+    }
+    const jobs = out.jobs || [];
+    card.hidden = false;
+    card.replaceChildren(
+      el("strong", {}, `${out.total} new strong match${out.total === 1 ? "" : "es"} since the last scan`),
+      el("p", { class: "muted" }, "Fit score 70+ based on your uploaded resume. Review the posting before applying."),
+      el("ul", {}, jobs.map((j) => {
+        const href = safeUrl(j.apply_url) || safeUrl(j.url);
+        const title = `${j.best.score} · ${j.title} at ${j.company}${j.location ? ` — ${j.location}` : ""}`;
+        return el("li", {}, href
+          ? el("a", { href, target: "_blank", rel: "noopener noreferrer" }, title)
+          : title);
+      }))
+    );
+  } catch (e) {
+    card.hidden = false;
+    card.replaceChildren(el("p", { class: "error" }, `Could not load dashboard alerts: ${e.message}`));
+  }
+}
+
 function masterLabel(slot) {
   const m = (info.masters || []).find((x) => x.slot === slot);
   return m ? m.label : `resume ${slot}`;
@@ -152,7 +210,12 @@ function masterLabel(slot) {
 // ---- jobs list -------------------------------------------------------------------------------
 
 function filters() {
-  const f = { min: Number($("f-min").value), q: $("f-q").value.trim() };
+  const f = {
+    min: Number($("f-min").value),
+    q: $("f-q").value.trim(),
+    posted_after: $("f-posted-after").value,
+    posted_before: $("f-posted-before").value,
+  };
   for (const box of document.querySelectorAll("[data-filter]")) f[box.dataset.filter] = box.checked;
   return f;
 }
@@ -160,6 +223,8 @@ function restoreFilters() {
   const f = load(FILTERS_KEY, null);
   if (!f) return;
   if (typeof f.min === "number") $("f-min").value = f.min;
+  if (typeof f.posted_after === "string") $("f-posted-after").value = f.posted_after;
+  if (typeof f.posted_before === "string") $("f-posted-before").value = f.posted_before;
   for (const box of document.querySelectorAll("[data-filter]")) if (box.dataset.filter in f) box.checked = Boolean(f[box.dataset.filter]);
   $("f-min-out").textContent = $("f-min").value;
 }
@@ -172,6 +237,8 @@ async function loadJobs(state, more = false) {
   const params = { state, skip: more ? list.jobs.length : 0 };
   if (state === "new") {
     params.min = f.min;
+    if (f.posted_after) params.posted_after = f.posted_after;
+    if (f.posted_before) params.posted_before = f.posted_before;
     if (f.q) params.q = f.q;
     for (const k of ["houston", "energy", "sponsors", "startups", "hide_closed"]) if (f[k]) params[k] = 1;
   }
@@ -201,7 +268,7 @@ function renderJobs() {
   const { jobs, total } = lists.new;
   $("jobs-caption").textContent = (info.masters || []).length
     ? `${total} job${total === 1 ? "" : "s"} to review, best first. Ranked by fit with your better resume, then your preferences: `
-      + "Houston, H-1B sponsorship, oil & gas / energy, AI-LLM and data roles."
+      + `${(info.search_settings && info.search_settings.locations || []).join(", ") || "all locations"}, H-1B sponsorship, energy, AI/LLM and data roles.`
     : "";
   const open = new Set([...$("jobs-list").querySelectorAll("details[open]")].map((d) => d.dataset.id));
   $("jobs-list").replaceChildren(...jobs.map((j) => jobCard(j, open.has(j.id))));
@@ -530,13 +597,16 @@ document.addEventListener("DOMContentLoaded", () => {
   const reload = () => { clearTimeout(timer); timer = setTimeout(() => loadJobs("new"), 250); };
   $("f-q").addEventListener("input", reload);
   $("f-min").addEventListener("input", () => { $("f-min-out").textContent = $("f-min").value; reload(); });
+  $("f-posted-after").addEventListener("change", reload);
+  $("f-posted-before").addEventListener("change", reload);
+  $("save-search-settings").addEventListener("click", saveSearchSettings);
   for (const box of document.querySelectorAll("[data-filter]")) box.addEventListener("change", reload);
   $("jobs-more").addEventListener("click", () => loadJobs("new", true));
   $("discarded-more").addEventListener("click", () => loadJobs("discarded", true));
   $("export").addEventListener("click", () => download(`applications-${today()}.json`, JSON.stringify(info.applications || {}, null, 2), "application/json"));
   $("import").addEventListener("change", onImport);
 
-  // New results arrive every hour: refresh quietly every 5 minutes while the page is open.
+  // Refresh scan status and dashboard alerts while the page is open.
   setInterval(async () => {
     if (document.hidden || $("app-view").hidden) return;
     try { await refreshInfo(); if (tab === "jobs" && !$("jobs-list").querySelector("details[open]")) loadJobs("new"); }

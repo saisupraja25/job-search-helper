@@ -47,14 +47,27 @@
     </nav>
 
     <main>
-      <!-- Jobs found by the hourly agent -->
+      <!-- Jobs found by the scheduled agent -->
       <section id="panel-jobs" role="tabpanel">
         <div id="no-masters" class="card notice" hidden>
-          <strong>Start here:</strong> upload your two master resumes on the
-          <button class="link" data-goto="masters">Master resumes</button> tab. The hourly agent on your Mac then
-          searches for jobs that fit them and the results appear here.
+          <strong>Start here:</strong> upload a master resume on the
+          <button class="link" data-goto="masters">Master resumes</button> tab. The scheduled scan uses it to find
+          and score matching openings.
         </div>
         <div id="agent-card" class="card agent" hidden></div>
+        <div id="new-alerts" class="card notice" role="status" aria-live="polite" hidden></div>
+
+        <div class="card search-settings">
+          <h2>Scheduled search locations</h2>
+          <p class="muted">Scans run daily at 8:00 AM America/Chicago. Enter one or more cities, regions, or countries,
+            one per line. Leave blank to search every location. Changes apply to the next scan.</p>
+          <label for="scan-locations">Locations</label>
+          <textarea id="scan-locations" rows="3" placeholder="Austin, TX&#10;Remote - United States"></textarea>
+          <div class="row">
+            <button id="save-search-settings" class="primary">Save locations</button>
+            <span id="search-settings-msg" class="muted" role="status"></span>
+          </div>
+        </div>
 
         <div class="card filters">
           <div class="filter-row">
@@ -62,6 +75,11 @@
             <label class="slider">Minimum fit <output id="f-min-out">55</output>
               <input id="f-min" type="range" min="0" max="100" step="5" value="55">
             </label>
+          </div>
+          <div class="filter-row date-filters">
+            <label>Posted from <input id="f-posted-after" type="date"></label>
+            <label>Posted through <input id="f-posted-before" type="date"></label>
+            <span class="muted">Jobs without a posting date are omitted when a date range is set.</span>
           </div>
           <div class="filter-row checks">
             <label class="check"><input type="checkbox" data-filter="houston"> Houston only</label>
@@ -99,7 +117,7 @@
       <section id="panel-discarded" role="tabpanel" hidden>
         <div class="card">
           <h2>Discarded jobs</h2>
-          <p class="muted">Jobs you set aside. The hourly agent won't bring them back to your list. Restore one to see it again.</p>
+          <p class="muted">Jobs you set aside won't return to your new-jobs list. Restore one to see it again.</p>
           <div id="discarded-list"></div>
           <div class="row center"><button id="discarded-more" class="ghost" hidden>Show more</button></div>
         </div>
@@ -107,7 +125,7 @@
 
       <!-- Master resumes -->
       <section id="panel-masters" role="tabpanel" hidden>
-        <p class="muted">The hourly agent searches with the job titles from both resumes and scores every job against
+        <p class="muted">The scheduled agent searches with the job titles from both resumes and scores every job against
           each one, so you can see which resume to send. Uploading a new file replaces that slot's resume; jobs are then
           scored again with it over the next few runs.</p>
         <div id="masters" class="masters"></div>
