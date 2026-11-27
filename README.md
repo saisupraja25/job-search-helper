@@ -174,3 +174,4 @@ python -m pytest -q
 ```
 
 The tests use fake job boards and a fake AI provider, so they need no keys and cost nothing.
+# job-search-helper
