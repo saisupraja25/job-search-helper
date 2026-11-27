@@ -19,7 +19,7 @@ import mimetypes
 import os
 import sys
 import time
-from datetime import date
+from datetime import date, time as datetime_time
 from functools import wraps
 from pathlib import Path
 from urllib.parse import quote
@@ -54,8 +54,6 @@ MIN_PASSWORD = 12
 MAX_UPLOAD = 4 * 1024 * 1024  # Vercel refuses request bodies over 4.5 MB
 MAX_JSON = 1024 * 1024
 PAGE_SIZE = 100
-TAG_FILTERS = {"houston": "Houston", "energy": "Oil & Gas / Energy", "startups": "Startup",
-               "ai": "AI / LLM", "data": "Data Eng"}
 JOB_FIELDS = ("id", "title", "company", "location", "url", "apply_url", "source", "remote", "description", "posted")
 DB_DOWN = ("Could not reach the database. In MongoDB Atlas, check that Network Access allows connections from "
            "anywhere (0.0.0.0/0), since Vercel's addresses change, and that MONGODB_URI is correct.")
@@ -313,10 +311,11 @@ async def data(request: Request):
     def build():
         store = get_store()
         run = store.last_run()
+        settings = store.search_settings()
         return {"masters": [_master_summary(m) for _, m in sorted(store.masters().items())],
                 "last_run": clean({k: v for k, v in run.items() if k != "_id"}) if run else None,
-                "last_searched": clean(store.last_searched()), "counts": store.counts(),
-                "applications": store.applications(), "search_settings": store.search_settings()}
+                "last_searched": clean(store.last_searched()), "counts": store.counts(settings["locations"]),
+                "applications": store.applications(), "search_settings": settings}
     return JSONResponse(await run_in_threadpool(build))
 
 
@@ -340,8 +339,6 @@ async def jobs(request: Request):
             raise BadRequest("The start date must be on or before the end date.")
         docs, total = store.list_jobs(
             state, min_score=_int(q.get("min"), 0, 0, 100),
-            tags_all=[tag for key, tag in TAG_FILTERS.items() if _flag(request, key)],
-            sponsors_only=_flag(request, "sponsors"),
             open_since=active_search if _flag(request, "hide_closed") else None,
             text=q.get("q", ""), locations=settings["locations"] if state == "new" else None,
             posted_after=posted_after, posted_before=posted_before,
@@ -372,7 +369,18 @@ async def search_settings(request: Request):
         if location and location.casefold() not in seen:
             normalized.append(location)
             seen.add(location.casefold())
-    return JSONResponse(await run_in_threadpool(store.save_search_settings, normalized))
+    current = await run_in_threadpool(store.search_settings)
+    scheduled_time = body.get("scheduled_time", current["scheduled_time"])
+    if not isinstance(scheduled_time, str):
+        raise BadRequest("Choose a whole-hour time in HH:00 format (America/Chicago).")
+    try:
+        parsed_time = datetime_time.fromisoformat(scheduled_time)
+    except ValueError as e:
+        raise BadRequest("Choose a whole-hour time in HH:00 format (America/Chicago).") from e
+    if parsed_time.minute or parsed_time.second or parsed_time.microsecond \
+            or scheduled_time != parsed_time.strftime("%H:%M"):
+        raise BadRequest("Choose a whole-hour time in HH:00 format (America/Chicago).")
+    return JSONResponse(await run_in_threadpool(store.save_search_settings, normalized, scheduled_time))
 
 
 @protected

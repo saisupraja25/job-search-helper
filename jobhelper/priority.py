@@ -1,13 +1,4 @@
-"""Your job preferences, in one place, used by both the hourly scan and the web page.
-
-Order of preference:
-  1. Houston-area jobs
-  2. Oil & gas / energy companies or domains
-  3. AI engineering on LLM applications (RAG, agents, GenAI), and data engineering
-  4. General software engineering
-Heavily ML-research / model-training roles are moved down.
-H-1B sponsorship is required: jobs that rule it out are hidden, and employers who sponsor move up.
-"""
+"""Resume-fit scoring prompts and descriptive job tags shared across the app."""
 from __future__ import annotations
 
 import re
@@ -15,25 +6,13 @@ import re
 from .filters import is_houston
 from .visa import visa_info, visa_label
 
-FOCUS = ("Top priority: Houston, Texas roles, especially at oil & gas / energy companies. "
-         "Preferred work: AI engineering on LLM applications (RAG, agents, GenAI, LLM APIs) and data engineering "
-         "(pipelines, Databricks, Spark, SQL, cloud data platforms); software engineering roles are also good. "
-         "De-prioritize roles centered on ML research, model training, recommendation/ranking or computer vision. "
-         "The candidate needs H-1B visa sponsorship: treat 'no sponsorship', US-citizen-only or security-clearance "
-         "requirements as a disqualifying gap.")
-
-# Job titles every scan searches for, on top of the ones read from your resume(s).
-FOCUS_TITLES = [
-    "ai engineer", "llm", "genai", "gen ai", "generative ai", "applied ai", "ai/ml engineer",
-    "ai software engineer", "agentic", "ai developer", "forward deployed engineer", "ai data engineer",
-    "data engineer", "data platform", "analytics engineer", "etl developer", "big data",
-    "software engineer", "backend engineer", "software developer", "machine learning engineer", "ml engineer",
-]
-# Wider titles energy companies use; only kept for HOUSTON jobs so remote results don't fill with noise.
-HOUSTON_ONLY_TITLES = [
-    "data and analytics", "data analytics", "data architect", "data integration", "digital technology",
-    "automation engineer", "developer", "cloud engineer", "solutions engineer", "ai", "data scientist",
-]
+FOCUS = (
+    "Evaluate each job only against evidence in the candidate's resume: relevant skills, experience, "
+    "seniority, responsibilities, and demonstrated accomplishments. Do not award preference points based on "
+    "the job's city, employer's industry, company size, or visa sponsorship. Credit domain-specific qualifications "
+    "only when the posting requires them and the resume shows them. Treat missing qualifications as gaps only "
+    "when the posting requires them."
+)
 
 ENERGY_COMPANIES = {
     "chevron", "baker hughes", "shell", "conocophillips", "kbr", "enbridge", "williams", "fervo energy",
@@ -102,19 +81,11 @@ def tags_for(job: dict) -> list[str]:
     return tags
 
 
-def priority_score(job: dict, score: int) -> int:
-    """The AI's fit score, adjusted for your preferences. Used to order the list you apply from."""
-    tags = tags_for(job)
-    bonus = (15 if "Houston" in tags else 0) + (10 if "Oil & Gas / Energy" in tags else 0) \
-        + (6 if "AI / LLM" in tags else 0) + (4 if "Data Eng" in tags else 0) - (12 if "ML-heavy" in tags else 0) \
-        + (8 if "Sponsors visa" in tags else 5 if "Sponsored H-1B before" in tags else 0) \
-        - (40 if "No sponsorship" in tags else 0) + (3 if "Startup" in tags else 0)
-    return score + bonus
+def priority_score(score: int) -> int:
+    """Keep ranking equal to the AI's resume-fit score."""
+    return score
 
 
-def scan_order(job: dict, skills_overlap: int) -> tuple:
-    """Which not-yet-scored jobs the hourly scan should score first."""
-    tags = tags_for(job)
-    return ("No sponsorship" not in tags, "Houston" in tags,
-            ("Sponsors visa" in tags) * 2 + ("Sponsored H-1B before" in tags), "Oil & Gas / Energy" in tags,
-            ("AI / LLM" in tags) + ("Data Eng" in tags) - ("ML-heavy" in tags), skills_overlap)
+def scan_order(skills_overlap: int) -> tuple[int]:
+    """Prioritize jobs with more overlap between the resume's skills and posting text."""
+    return (skills_overlap,)

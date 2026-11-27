@@ -10,7 +10,7 @@ from typing import Callable
 import requests
 
 from . import companies
-from .filters import html_to_text, is_houston, is_remote_us, location_ok, title_ok
+from .filters import html_to_text, is_us_location, location_ok, title_ok
 from .models import Job
 from .visa import visa_info
 
@@ -87,7 +87,7 @@ def fetch_lever(
         if not title_ok(j.get("text", ""), keywords):
             continue
         if not location_ok(loc, include_remote, remote_flag=remote,
-                           country=j.get("country", "") if remote else "", locations=locations):
+                           country=j.get("country", ""), locations=locations):
             continue
         desc = "\n\n".join(
             p for p in [j.get("descriptionPlain", ""), *[
@@ -129,7 +129,7 @@ def fetch_ashby(
         loc = " / ".join(l for l in locs if l)
         wt = (j.get("workplaceType") or "").lower()
         remote = wt == "remote" or (not wt and bool(j.get("isRemote")))
-        country = ((j.get("address") or {}).get("postalAddress") or {}).get("addressCountry", "") if remote else ""
+        country = ((j.get("address") or {}).get("postalAddress") or {}).get("addressCountry", "")
         if not location_ok(loc, include_remote, remote_flag=remote, country=country, locations=locations):
             continue
         jobs.append(
@@ -149,7 +149,7 @@ def fetch_ashby(
     return jobs
 
 
-# ---- Workday (big Houston employers) -------------------------------------------------------
+# ---- Workday employer boards ---------------------------------------------------------------
 
 WORKDAY_PAGE = 20  # Workday's maximum page size
 WORKDAY_MAX_JOBS = 400  # safety cap per employer
@@ -177,23 +177,6 @@ def _walk_facets(facets, param=""):
                 yield p, v.get("descriptor", ""), v.get("id"), v.get("count") or 0
 
 
-def houston_facet(facets) -> tuple[str, list[str]] | None:
-    """Find the careers site's own location filter values for the Houston area.
-    Sites name the filter differently ("locations", "locationHierarchy1", ...); we use one of them,
-    because applying two location filters at once would require both to match."""
-    by_param: dict[str, list[str]] = {}
-    counts: dict[str, int] = {}
-    for param, desc, vid, count in _walk_facets(facets):
-        if "location" in param.lower() and vid and (is_houston(desc) or re.search(r"\bhouston\b", desc, re.I)
-                                                    or desc.strip().lower() in {"the woodlands", "sugar land", "katy", "spring"}):
-            by_param.setdefault(param, []).append(vid)
-            counts[param] = counts.get(param, 0) + count
-    if not by_param:
-        return None
-    best = max(by_param, key=lambda prm: counts[prm])  # the filter level that covers the most Houston jobs
-    return best, by_param[best]
-
-
 def location_facet(facets, locations: list[str]) -> tuple[str, list[str]] | None:
     """Find Workday location facet values matching any requested city, region, or country."""
     terms = {
@@ -215,6 +198,20 @@ def location_facet(facets, locations: list[str]) -> tuple[str, list[str]] | None
     return best, by_param[best]
 
 
+def us_location_facet(facets) -> tuple[str, list[str]] | None:
+    """Find the broadest Workday location facet containing U.S.-based or U.S.-eligible jobs."""
+    by_param: dict[str, list[str]] = {}
+    counts: dict[str, int] = {}
+    for param, desc, vid, count in _walk_facets(facets):
+        if "location" in param.lower() and vid and is_us_location(desc):
+            by_param.setdefault(param, []).append(vid)
+            counts[param] = counts.get(param, 0) + count
+    if not by_param:
+        return None
+    best = max(by_param, key=lambda prm: counts[prm])
+    return best, by_param[best]
+
+
 def fetch_workday(
     entry: tuple, keywords: list[str], include_remote: bool, locations: list[str] | None = None
 ) -> list[Job]:
@@ -223,10 +220,10 @@ def fetch_workday(
     base = f"https://{tenant}.{server}.myworkdayjobs.com"
     api = f"{base}/wday/cxs/{tenant}/{site}"
     first = _post_json(f"{api}/jobs", {"limit": 1, "offset": 0, "searchText": "", "appliedFacets": {}})
-    facet = houston_facet((first or {}).get("facets")) if locations is None \
-        else location_facet((first or {}).get("facets"), locations)
-    if locations is None and not facet:
-        log.info("%s: no Houston location on its careers site", company)
+    facet = location_facet((first or {}).get("facets"), locations) if locations \
+        else us_location_facet((first or {}).get("facets"))
+    if not locations and not facet:
+        log.info("%s: no U.S. location facet on its careers site", company)
         return []
     applied_facets = {facet[0]: facet[1]} if facet else {}
     candidates: dict[str, dict] = {}
@@ -252,8 +249,6 @@ def fetch_workday(
         locs = [info.get("location") or ""] + list(info.get("additionalLocations") or [])
         loc = " / ".join(l for l in locs if l)
         remote = "remote" in (info.get("remoteType") or "").lower() or "remote" in loc.lower()
-        if locations is None and not is_houston(loc):
-            loc = f"Houston area, TX / {loc}"  # matched the site's Houston filter (e.g. "TX Houston - Tower")
         if not location_ok(loc, include_remote, remote_flag=remote, locations=locations):
             continue
         url = info.get("externalUrl") or f"{base}/{site}{path}"
@@ -299,38 +294,25 @@ def fetch_hn(
             parts = [x.strip() for x in header.split("|") if x.strip()]
             if len(parts) < 3:
                 continue
-            roles = [x for x in parts[1:] if title_ok(x, keywords)]
-            if not roles:
+            role = parts[1]
+            if not title_ok(role, keywords):
                 continue
-            remote_parts = [x for x in parts[1:] if re.search(r"\bremote\b", x, re.I)]
-            if locations is None:
-                matched_location = is_houston(header) or (
-                    include_remote and any(is_remote_us(x) for x in remote_parts)
-                )
-            else:
-                matched_location = location_ok(
-                    header, include_remote, remote_flag=bool(remote_parts), locations=locations
-                )
-            if not matched_location:
+            location = parts[2]
+            remote = bool(re.search(r"\bremote\b", location, re.I))
+            if not location_ok(location, include_remote, remote_flag=remote, locations=locations):
                 continue
-            loc_parts = [x for x in parts[1:] if is_houston(x) or re.search(
-                r"\b(remote|onsite|on-site|hybrid)\b", x, re.I
-            )]
-            if locations:
-                loc_parts = [x for x in parts[1:] if any(
-                    target.casefold() in x.casefold() for target in locations
-                )]
+            loc_parts = [location] if location else []
             links = URL_RE.findall(header)
             post_url = f"https://news.ycombinator.com/item?id={c['id']}"
             jobs.append(Job(
                 id=f"hn:{c['id']}",
-                title=roles[0][:120],
+                title=role[:120],
                 company=re.sub(r"\s+", " ", parts[0])[:80],
                 location=(" / ".join(loc_parts) or "See post")[:160],
                 url=post_url,
                 apply_url=links[0] if links else post_url,
                 source="hacker news",
-                remote=bool(remote_parts),
+                remote=remote,
                 description=html_to_text(raw),
                 posted=(c.get("created_at") or "")[:10],
                 extra={"startup": True},

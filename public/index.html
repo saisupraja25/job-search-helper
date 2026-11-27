@@ -58,13 +58,16 @@
         <div id="new-alerts" class="card notice" role="status" aria-live="polite" hidden></div>
 
         <div class="card search-settings">
-          <h2>Scheduled search locations</h2>
-          <p class="muted">Scans run daily at 8:00 AM America/Chicago. Enter one or more cities, regions, or countries,
-            one per line. Leave blank to search every location. Changes apply to the next scan.</p>
-          <label for="scan-locations">Locations</label>
+          <h2>Daily search settings</h2>
+          <p class="muted">Search blank to include all U.S. locations and U.S.-eligible remote jobs, or enter U.S.
+            cities/states to narrow the results. Recommendations are ranked solely by resume fit. Applications open
+            on the employer's site for you to review and submit.</p>
+          <label for="scan-locations">Optional U.S. locations (one per line; blank means all U.S.)</label>
           <textarea id="scan-locations" rows="3" placeholder="Austin, TX&#10;Remote - United States"></textarea>
+          <label for="scan-time">Daily scan time (America/Chicago)</label>
+          <input id="scan-time" type="time" step="3600" value="08:00">
           <div class="row">
-            <button id="save-search-settings" class="primary">Save locations</button>
+            <button id="save-search-settings" class="primary">Save settings</button>
             <span id="search-settings-msg" class="muted" role="status"></span>
           </div>
         </div>
@@ -82,10 +85,6 @@
             <span class="muted">Jobs without a posting date are omitted when a date range is set.</span>
           </div>
           <div class="filter-row checks">
-            <label class="check"><input type="checkbox" data-filter="houston"> Houston only</label>
-            <label class="check"><input type="checkbox" data-filter="energy"> Oil &amp; gas / energy</label>
-            <label class="check"><input type="checkbox" data-filter="sponsors"> Known H-1B sponsors</label>
-            <label class="check"><input type="checkbox" data-filter="startups"> Startups</label>
             <label class="check"><input type="checkbox" data-filter="hide_closed" checked> Hide jobs no longer listed</label>
           </div>
         </div>

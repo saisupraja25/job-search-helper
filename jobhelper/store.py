@@ -6,13 +6,12 @@ Collections (database MONGODB_DB, default "job_search_helper"):
                        and the profile the AI read from it.
   jobs                 One document per job the agent found (_id = job id, e.g. "greenhouse:acme:123"):
                          the posting (title, company, location, links, first 2,500 characters of the description)
-                         tags, visa       Houston / energy / AI / data / startup, and H-1B sponsorship
+                         tags, visa       descriptive location, industry, and sponsorship metadata
                          first_seen_at    when the agent first found it
                          last_seen_at     the last time it was still listed (older than the last run = filled)
                          scores           the AI's score for each resume, keyed by that resume's fingerprint
                                           (so replacing a resume gets it re-scored, and the old score stays apart)
-                         best, priority   best score among your current master resumes, and the ranking used
-                                          on the website (that score adjusted for your preferences)
+                         best, priority   best score among your current master resumes, used for ranking
                          status           "new", "applied" or "discarded"
                          cover_letters    AI drafts, keyed by resume fingerprint
   applications         One document per job you applied to (_id = job id): status (Applied, Interview, ...),
@@ -32,6 +31,7 @@ from bson import Binary
 from pymongo import DESCENDING, MongoClient, UpdateOne
 
 from .compress import restore, shrink
+from .filters import is_us_location
 from .priority import priority_score
 
 SLOTS = ("1", "2")
@@ -166,7 +166,7 @@ class Store:
             if options:
                 score, h = max(options)
                 best = {"score": score, "slot": current[h], "hash": h}
-                prio = priority_score(d, score)
+                prio = priority_score(score)
             else:
                 best, prio = None, None
             if best != d.get("best") or prio != d.get("priority"):
@@ -182,8 +182,6 @@ class Store:
         state: str = "new",
         *,
         min_score: int = 0,
-        tags_all: list[str] | None = None,
-        sponsors_only: bool = False,
         open_since: datetime | None = None,
         text: str = "",
         locations: list[str] | None = None,
@@ -194,14 +192,10 @@ class Store:
     ) -> tuple[list[dict], int]:
         if state not in JOB_STATES:
             raise ValueError("Unknown job list.")
-        q: dict = {"status": state, "visa": {"$ne": "no"}}
+        q: dict = {"status": state}
         if state == "new":
             q["best.score"] = {"$gte": min_score}
         and_ = []
-        if tags_all:
-            and_.append({"tags": {"$all": tags_all}})
-        if sponsors_only:
-            and_.append({"tags": {"$in": ["Sponsors visa", "Sponsored H-1B before"]}})
         if open_since:
             q["last_seen_at"] = {"$gte": open_since}
         if locations:
@@ -221,27 +215,54 @@ class Store:
             and_.append({"$or": [{"title": rx}, {"company": rx}, {"location": rx}]})
         if and_:
             q["$and"] = and_
-        sort = [("priority", DESCENDING), ("first_seen_at", DESCENDING)] if state == "new" \
+        sort = [("best.score", DESCENDING), ("first_seen_at", DESCENDING)] if state == "new" \
             else [("status_at", DESCENDING)]
+        if state == "new" and not locations:
+            docs = list(self.db.jobs.find(q, LIST_FIELDS).sort(sort))
+            docs = [d for d in docs if is_us_location(d.get("location", ""), bool(d.get("remote")))]
+            total = len(docs)
+            start = max(0, skip)
+            return docs[start:start + max(1, min(limit, 200))], total
         total = self.db.jobs.count_documents(q)
         docs = list(self.db.jobs.find(q, LIST_FIELDS).sort(sort).skip(max(0, skip)).limit(max(1, min(limit, 200))))
         return docs, total
 
     def search_settings(self) -> dict:
         doc = self.db.meta.find_one({"_id": "search_settings"}) or {}
-        return {"locations": doc.get("locations") or []}
+        return {"locations": doc.get("locations") or [], "scheduled_time": doc.get("scheduled_time") or "08:00"}
 
-    def save_search_settings(self, locations: list[str]) -> dict:
-        settings = {"_id": "search_settings", "locations": locations}
-        self.db.meta.replace_one({"_id": "search_settings"}, settings, upsert=True)
-        return {"locations": locations}
+    def save_search_settings(self, locations: list[str], scheduled_time: str = "08:00") -> dict:
+        self.db.meta.update_one(
+            {"_id": "search_settings"},
+            {"$set": {"locations": locations, "scheduled_time": scheduled_time}},
+            upsert=True,
+        )
+        return {"locations": locations, "scheduled_time": scheduled_time}
+
+    def claim_scheduled_run(self, run_date: str) -> bool:
+        self.db.meta.update_one(
+            {"_id": "search_settings"},
+            {"$setOnInsert": {"locations": [], "scheduled_time": "08:00"}},
+            upsert=True,
+        )
+        result = self.db.meta.update_one(
+            {"_id": "search_settings", "last_scheduled_date": {"$ne": run_date}},
+            {"$set": {"last_scheduled_date": run_date}},
+        )
+        return result.modified_count == 1
+
+    def release_scheduled_run(self, run_date: str) -> bool:
+        result = self.db.meta.update_one(
+            {"_id": "search_settings", "last_scheduled_date": run_date},
+            {"$unset": {"last_scheduled_date": ""}},
+        )
+        return result.modified_count == 1
 
     def high_fit_new_jobs(
         self, since: datetime, *, min_score: int = 70, locations: list[str] | None = None, limit: int = 10
     ) -> tuple[list[dict], int]:
         query: dict = {
             "status": "new",
-            "visa": {"$ne": "no"},
             "best.score": {"$gte": min_score},
             "$or": [
                 {"first_seen_at": {"$gte": since}},
@@ -253,21 +274,38 @@ class Store:
                 {"location": {"$regex": re.escape(location), "$options": "i"}}
                 for location in locations
             ]}]
+        sort = [("best.score", DESCENDING), ("first_seen_at", DESCENDING)]
+        if not locations:
+            docs = list(self.db.jobs.find(query, LIST_FIELDS).sort(sort))
+            docs = [d for d in docs if is_us_location(d.get("location", ""), bool(d.get("remote")))]
+            return docs[:max(1, min(limit, 50))], len(docs)
         total = self.db.jobs.count_documents(query)
-        docs = list(self.db.jobs.find(query, LIST_FIELDS).sort(
-            [("priority", DESCENDING), ("first_seen_at", DESCENDING)]
-        ).limit(max(1, min(limit, 50))))
+        docs = list(self.db.jobs.find(query, LIST_FIELDS).sort(sort).limit(max(1, min(limit, 50))))
         return docs, total
 
     def job(self, job_id: str) -> dict | None:
         return self.db.jobs.find_one({"_id": job_id})
 
-    def counts(self) -> dict:
-        out = {s: self.db.jobs.count_documents({"status": s, "visa": {"$ne": "no"},
-                                                **({"best": {"$ne": None}} if s == "new" else {})})
-               for s in JOB_STATES}
-        out["unscored"] = self.db.jobs.count_documents({"status": "new", "visa": {"$ne": "no"},
-                                                        "best": None})
+    def counts(self, locations: list[str] | None = None) -> dict:
+        def new_job_count(query: dict) -> int:
+            if locations:
+                query["$or"] = [
+                    {"location": {"$regex": re.escape(location), "$options": "i"}}
+                    for location in locations
+                ]
+                return self.db.jobs.count_documents(query)
+            docs = self.db.jobs.find(query, {"location": 1, "remote": 1})
+            return sum(is_us_location(d.get("location", ""), bool(d.get("remote"))) for d in docs)
+
+        out = {}
+        for state in JOB_STATES:
+            query: dict = {"status": state}
+            if state == "new":
+                query["best"] = {"$ne": None}
+                out[state] = new_job_count(query)
+            else:
+                out[state] = self.db.jobs.count_documents(query)
+        out["unscored"] = new_job_count({"status": "new", "best": None})
         return out
 
     def set_job_status(self, job_id: str, state: str) -> dict | None:

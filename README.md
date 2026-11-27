@@ -1,24 +1,23 @@
 # Job Search Helper
 
-Upload your resume and get a ranked list of matching jobs for locations you choose (or all locations),
-with an explanation of why you fit, what's missing, and a tailored cover letter for any job you choose.
+Upload your resume and get U.S. job recommendations ranked solely by how well your experience matches each
+posting, with an explanation of why you fit, what's missing, and a tailored cover letter for any job you choose.
 
-Use the local Streamlit app or the password-protected website on Vercel. The web dashboard supports
-user-selected locations and a daily GitHub Actions scan with high-fit job alerts. The local Streamlit search
-keeps its Houston and remote-US defaults.
+Use the local Streamlit app or the password-protected website on Vercel. Both search across U.S. locations,
+including remote jobs open to U.S.-based candidates. The web dashboard supports an optional location narrowing
+and a daily GitHub Actions scan at a time you choose.
 
 ## What it does
 
 1. **Reads your resume** (PDF, Word .docx, or .txt) and pulls out your skills, experience level,
    and the job titles you're a fit for. You can edit the titles.
-2. **Searches jobs, no keys needed:**
-   - **Houston employers' own careers sites** (Chevron, HPE, Baker Hughes, Shell, ConocoPhillips, KBR, Sysco,
-     Enbridge, Williams, AIG). It uses each site's own Houston location filter.
-   - **About 70 companies' job boards** on Greenhouse, Lever and Ashby (mostly remote-US tech roles, plus a few in Houston).
-   - The full list is in `jobhelper/companies.py`, and you can add more there.
-3. **Web version:** searches your selected locations (or all locations if you leave the list blank) and lets
-   you filter saved postings by their posted-date range.
-4. **Ranks** jobs with AI: a 0-100 fit score, reasons, gaps, and a resume tip, based on your uploaded resume.
+2. **Searches configured public job boards**, including Workday, Greenhouse, Lever, Ashby and Hacker News.
+   The source list is in `jobhelper/companies.py`; this is not every job website.
+3. **Web version:** searches all U.S. locations when the optional location list is blank; enter U.S. cities or
+   states to narrow it. You can also filter saved postings by their posted-date range.
+4. **Ranks** jobs with AI using resume evidence only: skills, experience, seniority and relevant accomplishments.
+   Location, industry, company type and sponsorship add no ranking bonuses; U.S. scope and optional locations
+   determine which postings are searched.
 5. **Writes a cover letter** for any job with one click, using only facts from your resume.
 6. **Tracks your applications** (Applied → Interview → Offer) on the "My applications" tab.
 
@@ -84,9 +83,7 @@ Stop it with `Ctrl+C` in the terminal.
 - Each job description is cut to its first 2,500 characters before scoring, to stay within free-tier limits.
   The requirements come first; the cut part is usually benefits and legal text.
 - Scanned-image PDFs can't be read. Upload the Word version, or a PDF saved from Word or Google Docs.
-- Houston energy companies post relatively few software and data engineering roles at any given time.
-  If you're open to related roles (for example "cloud engineer" or "data scientist"), add them in the
-  job-titles box after analyzing your resume.
+- Resume-derived titles can be edited in the local app if you want to broaden or narrow the search.
 - If a company changes its careers system, that company is skipped automatically. You can update or add
   companies in `jobhelper/companies.py`.
 
@@ -94,8 +91,9 @@ Stop it with `Ctrl+C` in the terminal.
 
 There are two parts, and they share one MongoDB database:
 
-- **The scheduled scanner** (`agent.py`) runs daily at 8:00 AM America/Chicago via GitHub Actions. It reads
-  your master resumes and saved location preferences from MongoDB, searches the configured company job boards
+- **The scheduled scanner** (`agent.py`) runs daily at the saved whole-hour time in America/Chicago via GitHub Actions.
+  The workflow checks once an hour, then uses a database guard to run only once per Central Time day. It reads
+  your master resumes and saved U.S. location preferences from MongoDB, searches the configured company job boards
   plus Hacker News, scores new jobs against **each** resume, and saves the results.
 - **The website** (`api/` and `public/`, hosted on Vercel) shows the jobs in the database and saves what you do:
   set scan locations, filter by posted-date range, review new high-fit alerts, mark jobs applied (and upload the
@@ -108,10 +106,10 @@ Everything is in the `job_search_helper` database (the full description is at th
 | Collection | What's in it |
 |---|---|
 | `masters` | Your two master resumes (`_id` "1" and "2"): the file, its text, its name, and what the AI read from it |
-| `jobs` | One document per job found: the posting, tags (Houston, energy, AI, data, startup), H-1B info, when it was first and last seen, the AI's score **for each resume**, the best score, the ranking, its status (`new`, `applied` or `discarded`), and cover letters |
+| `jobs` | One document per job found: the posting, descriptive tags and sponsorship info, when it was first and last seen, the AI's score **for each resume**, the best score and ranking, its status (`new`, `applied` or `discarded`), and cover letters |
 | `applications` | Jobs you applied to: status (Applied, Interview, Offer, Rejected, Withdrawn), dates, and details of the resume you sent |
 | `application_resumes` | The resume file you sent for each application, compressed |
-| `meta`, `agent_runs` | Search locations, the agent's latest run, and a 30-day history of runs |
+| `meta`, `agent_runs` | Search locations and time, the agent's latest run, and a 30-day history of runs |
 
 How things behave:
 
@@ -130,8 +128,8 @@ How things behave:
 
 ### Enable the daily cloud scan
 
-The GitHub Actions workflow runs at 8:00 AM Central Time, adjusting for daylight saving time. In the GitHub
-repository, open **Settings > Secrets and variables > Actions** and add:
+The GitHub Actions workflow checks hourly and runs once daily at the whole-hour time you save, adjusting for
+daylight saving time. In the GitHub repository, open **Settings > Secrets and variables > Actions** and add:
 
 | Secret | Value |
 |---|---|
@@ -140,10 +138,10 @@ repository, open **Settings > Secrets and variables > Actions** and add:
 | `MONGODB_DB` | Optional; defaults to `job_search_helper` |
 | `LLM_BASE_URL`, `LLM_MODEL` | Optional; only for a non-default AI provider |
 
-Make sure GitHub Actions is enabled for the repository. In the website's **Scheduled search locations** section,
-enter one city, region, or country per line; leave it blank to search all locations. Save changes. Use
-**Actions > Daily job scan > Run workflow** to test a scan immediately. GitHub scheduled workflows can start a
-few minutes late, so the scan checks the Central Time window before running.
+Make sure GitHub Actions is enabled for the repository. In the website's **Daily search settings** section,
+choose a whole-hour time in America/Chicago. Leave the optional U.S. locations blank for all U.S. locations, or
+enter cities/states one per line to narrow the results. Use **Actions > Daily job scan > Run workflow** to test
+a scan immediately. GitHub scheduled workflows can start late; the saved run is claimed once per Central Time day.
 
 The scanner scores up to 15 new jobs per resume each run. Each resume is analyzed once per resume version.
 
@@ -168,7 +166,8 @@ The scanner scores up to 15 new jobs per resume each run. Each resume is analyze
    don't have fixed addresses, so a narrower list would block them. Your database user's password still protects
    the data, so use a strong one.
 5. Click **Deploy**, open the link, and sign in. Upload your master resumes on the **Master resumes** tab, then
-   configure search locations. New jobs appear after the next scheduled scan or after you run the GitHub Action.
+   configure the daily scan time and optional U.S. locations. New jobs appear after the next scheduled scan or
+   after you run the GitHub Action.
 
 If you change an environment variable later, redeploy so it takes effect. Changing `APP_PASSWORD` signs you out
 everywhere. The website accepts resume files up to 4 MB (Vercel's upload limit).

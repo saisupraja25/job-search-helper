@@ -8,12 +8,12 @@ Each run:
   1. Reads your master resumes from the database (upload them on the website). A resume that's new or
      changed is read by the AI once, and its profile is saved.
   2. Searches configured company job boards plus Hacker News, using the job titles from both resumes and the
-     saved location settings.
+     saved location settings (blank means all U.S. locations, including U.S.-eligible remote).
   3. Saves every matching job (new ones as "new"; jobs you applied to or discarded keep their status), and
      notes which are still listed, so filled jobs can be hidden.
   4. Has the AI score up to --per-resume new jobs against EACH resume (best candidates first), and saves
      the scores. Jobs not scored yet are picked up in later runs.
-  5. Ranks every job by its best score and your preferences (Houston, H-1B, energy, AI/data roles).
+  5. Ranks every job by its best resume-fit score.
 Settings come from .env: MONGODB_URI, LLM_API_KEY (and LLM_BASE_URL / LLM_MODEL if not Groq).
 """
 from __future__ import annotations
@@ -31,9 +31,9 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
 from jobhelper import llm as ai  # noqa: E402
-from jobhelper.filters import is_houston, keyword_overlap, normalize_keywords, title_ok  # noqa: E402
+from jobhelper.filters import keyword_overlap, normalize_keywords, title_ok  # noqa: E402
 from jobhelper.models import ResumeProfile  # noqa: E402
-from jobhelper.priority import FOCUS, FOCUS_TITLES, HOUSTON_ONLY_TITLES, scan_order, tags_for  # noqa: E402
+from jobhelper.priority import FOCUS, scan_order, tags_for  # noqa: E402
 from jobhelper.sources import search_all  # noqa: E402
 from jobhelper.store import Store, now  # noqa: E402
 from jobhelper.visa import visa_label  # noqa: E402
@@ -58,7 +58,7 @@ def ensure_profiles(store: Store, llm: ai.LLM, masters: dict[str, dict], errors:
             profiles[slot] = ResumeProfile(**m["profile"])
             continue
         try:
-            p = ai.analyze_resume(llm, m["text"], FOCUS)
+            p = ai.analyze_resume(llm, m["text"], "")
             store.set_master_profile(slot, p.model_dump(), m["text_hash"])
             profiles[slot] = p
             log.info("Read master resume %s (%s)", slot, m.get("label"))
@@ -88,12 +88,9 @@ def run(store: Store, llm: ai.LLM, per_resume: int = 15, include_remote: bool = 
     profiles = ensure_profiles(store, llm, masters, errors)
     keywords = []
     for p in profiles.values():
-        keywords += p.search_keywords
-    core = normalize_keywords(keywords + FOCUS_TITLES)
+        keywords.extend(p.search_keywords + p.target_titles)
     locations = store.search_settings()["locations"]
-    search_keywords = normalize_keywords(
-        core + (HOUSTON_ONLY_TITLES if any(is_houston(location) for location in locations) else [])
-    )
+    search_keywords = normalize_keywords(keywords)
 
     # 2-3. Search and save.
     found = search_all(search_keywords, include_remote, locations=locations)
@@ -110,7 +107,7 @@ def run(store: Store, llm: ai.LLM, per_resume: int = 15, include_remote: bool = 
     log.info("Found %d matching jobs (%d new)", len(found), summary["new_jobs"])
 
     # 4. Score new jobs against each resume, best candidates first.
-    by_id = {j.id: j for j in found if j.extra.get("visa") != "no"}
+    by_id = {j.id: j for j in found}
     saved = store.jobs_by_ids(by_id, {"scores": 1, "status": 1})
     touched = set()
     stop = False
@@ -121,7 +118,7 @@ def run(store: Store, llm: ai.LLM, per_resume: int = 15, include_remote: bool = 
         h = m["text_hash"]
         todo = [by_id[i] for i, d in saved.items()
                 if d.get("status") == "new" and h not in (d.get("scores") or {})]
-        todo.sort(key=lambda j: scan_order(j.to_dict(), keyword_overlap(f"{j.title} {j.description}", profile.skills)),
+        todo.sort(key=lambda j: scan_order(keyword_overlap(f"{j.title} {j.description}", profile.skills)),
                   reverse=True)
         batch = todo[:per_resume]
         if not batch:
@@ -149,14 +146,13 @@ def run(store: Store, llm: ai.LLM, per_resume: int = 15, include_remote: bool = 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--per-resume", type=int, default=15, help="new jobs to score per resume each run")
-    ap.add_argument("--houston-only", action="store_true", help="skip remote jobs")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     logging.getLogger("jobhelper.sources").setLevel(logging.ERROR)  # one slow board isn't news
     store = None
     try:
         store = Store.from_env()
-        s = run(store, make_llm(), args.per_resume, not args.houston_only)
+        s = run(store, make_llm(), args.per_resume)
     except Exception as e:  # noqa: BLE001  (shown in the log and on the website; the next run tries again)
         log.exception("Agent run failed: %s", e)
         try:

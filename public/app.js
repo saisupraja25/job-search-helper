@@ -131,7 +131,7 @@ function renderHeader() {
   if (!run) {
     card.hidden = false;
     card.replaceChildren(el("p", {}, el("strong", {}, "The scheduled scan hasn't run yet. "),
-      "The scheduled scan runs daily at 8:00 AM America/Chicago via GitHub Actions."));
+      `The scheduled scan runs daily at ${(info.search_settings || {}).scheduled_time || "08:00"} America/Chicago via GitHub Actions.`));
     return;
   }
   const scored = Object.entries(run.scored || {}).map(([slot, n]) => `${n} for ${masterLabel(slot)}`).join(", ");
@@ -151,6 +151,7 @@ function renderSearchSettings() {
   if (settingsLoaded) return;
   const settings = info.search_settings || {};
   $("scan-locations").value = (settings.locations || []).join("\n");
+  $("scan-time").value = settings.scheduled_time || "08:00";
   settingsLoaded = true;
 }
 
@@ -161,9 +162,10 @@ async function saveSearchSettings() {
   message.textContent = "Saving...";
   try {
     const locations = $("scan-locations").value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-    info.search_settings = await api("/api/search-settings", { body: { locations } });
+    const scheduled_time = $("scan-time").value;
+    info.search_settings = await api("/api/search-settings", { body: { locations, scheduled_time } });
     settingsLoaded = true;
-    message.textContent = "Saved. The next scheduled scan will use these locations.";
+    message.textContent = `Saved. The next daily scan will run at ${scheduled_time} America/Chicago.`;
     await loadJobs("new");
     await refreshNotifications();
   } catch (e) {
@@ -240,7 +242,7 @@ async function loadJobs(state, more = false) {
     if (f.posted_after) params.posted_after = f.posted_after;
     if (f.posted_before) params.posted_before = f.posted_before;
     if (f.q) params.q = f.q;
-    for (const k of ["houston", "energy", "sponsors", "startups", "hide_closed"]) if (f[k]) params[k] = 1;
+    if (f.hide_closed) params.hide_closed = 1;
   }
   const seq = ++loadSeq;
   try {
@@ -267,8 +269,7 @@ function applyLink(job, label = "Open & apply ↗") {
 function renderJobs() {
   const { jobs, total } = lists.new;
   $("jobs-caption").textContent = (info.masters || []).length
-    ? `${total} job${total === 1 ? "" : "s"} to review, best first. Ranked by fit with your better resume, then your preferences: `
-      + `${(info.search_settings && info.search_settings.locations || []).join(", ") || "all locations"}, H-1B sponsorship, energy, AI/LLM and data roles.`
+    ? `${total} job${total === 1 ? "" : "s"} to review, best first. Ranked solely by fit with your uploaded resumes.`
     : "";
   const open = new Set([...$("jobs-list").querySelectorAll("details[open]")].map((d) => d.dataset.id));
   $("jobs-list").replaceChildren(...jobs.map((j) => jobCard(j, open.has(j.id))));

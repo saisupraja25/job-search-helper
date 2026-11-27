@@ -22,11 +22,11 @@ def test_remote_us():
     assert not is_remote_us("New York, NY")  # not remote
     assert is_remote_us("New York, NY", remote_flag=True, country="USA")
     assert not is_remote_us("Toronto", remote_flag=True, country="CA")
-    # Region-locked remote roles are excluded; open ones are kept
-    assert not is_remote_us("Remote - Seattle")
-    assert not is_remote_us("Remote - SF Bay Area")
-    assert not is_remote_us("Remote - NYC")
-    assert not is_remote_us("Remote - California")
+    assert is_remote_us("Remote - Seattle")
+    assert is_remote_us("Remote - SF Bay Area")
+    assert is_remote_us("Remote - NYC")
+    assert is_remote_us("Remote - California")
+    assert is_remote_us("Remote - NY")
     assert is_remote_us("Remote, CA, WA, US")
     assert is_remote_us("Remote, New York, United States, AMER")
     assert is_remote_us("Remote, Global")
@@ -40,17 +40,22 @@ def test_remote_us():
 
 def test_location_ok_respects_remote_toggle():
     assert location_ok("Houston, TX", include_remote=False)
+    assert location_ok("San Francisco, CA", include_remote=False)
     assert not location_ok("Remote - US", include_remote=False)
     assert location_ok("Remote - US", include_remote=True)
-    assert not location_ok("San Francisco, CA", include_remote=True)
+    assert not location_ok("London, UK", include_remote=True)
 
 
-def test_location_ok_supports_any_and_user_selected_locations():
-    assert location_ok("London, UK", False, locations=[])
+def test_location_ok_defaults_to_all_us_and_supports_custom_locations():
+    assert not location_ok("London, UK", True, locations=[])
+    assert location_ok("Austin, TX", True, locations=[])
+    assert location_ok("Seattle, Washington", True, locations=[])
+    assert location_ok("Remote - California", True, locations=[])
+    assert not location_ok("Remote - Canada", True, locations=[])
     assert location_ok("Austin, TX", False, locations=["Austin, TX"])
     assert location_ok("Remote", False, remote_flag=True, country="Canada", locations=["Canada"])
     assert not location_ok("Toronto, Canada", True, locations=["Austin, TX"])
-    assert location_ok("Houston, TX", False)  # legacy desktop search behavior
+    assert location_ok("Houston, TX", False)
 
 
 def test_title_matching():
@@ -65,6 +70,7 @@ def test_title_matching():
     assert not title_ok("Data Analyst", kws)
     assert not title_ok("Sales Engineer", kws)
     assert not title_ok("Data Center Mechanical Engineer", kws)
+    assert title_ok("Engineering Manager", ["engineering manager"])
     assert title_ok("Senior Software  Engineer", kws)  # extra spaces
 
 

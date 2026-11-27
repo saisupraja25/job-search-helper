@@ -147,14 +147,27 @@ def test_missing_database_setting(client, monkeypatch):
 
 def test_search_location_preferences(client, store):
     login(client)
-    assert client.get("/api/search-settings").json() == {"locations": []}
+    assert client.get("/api/search-settings").json() == {"locations": [], "scheduled_time": "08:00"}
     out = client.post("/api/search-settings", json={
-        "locations": [" Austin, TX ", "austin, tx", "London, UK"]
+        "locations": [" Austin, TX ", "austin, tx", "London, UK"], "scheduled_time": "12:00"
     })
     assert out.status_code == 200
     assert out.json()["locations"] == ["Austin, TX", "London, UK"]
-    assert client.get("/api/data").json()["search_settings"]["locations"] == ["Austin, TX", "London, UK"]
+    assert out.json()["scheduled_time"] == "12:00"
+    settings = client.get("/api/data").json()["search_settings"]
+    assert settings == {"locations": ["Austin, TX", "London, UK"], "scheduled_time": "12:00"}
     assert client.post("/api/search-settings", json={"locations": "Austin"}).status_code == 400
+    assert client.post("/api/search-settings", json={"locations": [], "scheduled_time": "12:30"}).status_code == 400
+
+
+def test_scheduled_run_can_be_claimed_once_per_day(store):
+    assert store.claim_scheduled_run("2026-11-20")
+    assert not store.claim_scheduled_run("2026-11-20")
+    assert store.release_scheduled_run("2026-11-20")
+    assert store.claim_scheduled_run("2026-11-20")
+    assert not store.release_scheduled_run("2026-11-19")
+    assert store.claim_scheduled_run("2026-11-21")
+    assert store.search_settings()["scheduled_time"] == "08:00"
 
 
 def test_jobs_filter_by_posted_date(client, store):
@@ -163,7 +176,7 @@ def test_jobs_filter_by_posted_date(client, store):
         {"_id": "j:austin", "status": "new", "visa": "unknown", "location": "Austin, TX",
          "posted": "2026-11-20", "best": {"score": 80}, "first_seen_at": store.last_searched()},
         {"_id": "j:london", "status": "new", "visa": "unknown", "location": "London, UK",
-         "posted": "2026-11-05", "best": {"score": 75}},
+         "posted": "2026-11-15", "best": {"score": 75}},
         {"_id": "j:unknown", "status": "new", "visa": "unknown", "location": "Austin, TX",
          "best": {"score": 90}},
     ])
@@ -210,37 +223,42 @@ def test_agent_without_masters_records_a_note(store, fake_ai):
 def test_agent_scores_each_job_against_both_resumes(client, store, fake_ai, monkeypatch):
     login(client)
     upload_masters(client)
-    jobs = [job(1), job(2), job(3, extra={"visa": "no", "h1b_history": 0})]
+    jobs = [job(1), job(2), job(3, company="Shell", location="Remote - United States",
+                              extra={"visa": "no", "h1b_history": 0})]
     monkeypatch.setattr(agent, "search_all", lambda kw, remote, locations=None: jobs)
 
     s = agent.run(store, llm(), per_resume=10)
-    assert s["found"] == 3 and s["new_jobs"] == 3 and s["scored"] == {"1": 2, "2": 2}
+    assert s["found"] == 3 and s["new_jobs"] == 3 and s["scored"] == {"1": 3, "2": 3}
     assert fake_ai["analyze"] == 2  # each resume read once
     doc = store.job("greenhouse:acme:1")
     assert len(doc["scores"]) == 2 and doc["best"] == {"score": 85, "slot": "1", "hash": fingerprint(RESUME_A.decode())}
-    assert doc["priority"] > 85 and doc["status"] == "new"
-    assert "scores" not in store.job("greenhouse:acme:3")  # rules out sponsorship: never scored
+    assert doc["priority"] == 85 and doc["status"] == "new"
+    assert len(store.job("greenhouse:acme:3")["scores"]) == 2  # sponsorship no longer affects eligibility
+    assert all(
+        store.job(f"greenhouse:acme:{i}")["priority"] == store.job(f"greenhouse:acme:{i}")["best"]["score"]
+        for i in (1, 2, 3)
+    )
     store.db.jobs.update_one({"_id": "greenhouse:acme:2"}, {"$set": {"best.score": 65}})
     alerts = client.get("/api/notifications").json()
-    assert alerts["total"] == 1 and alerts["jobs"][0]["best"]["score"] == 85
+    assert alerts["total"] == 2 and alerts["jobs"][0]["best"]["score"] == 85
 
     # A second run doesn't score or read the resumes again.
     s = agent.run(store, llm())
     assert s["new_jobs"] == 0 and s["scored"] == {"1": 0, "2": 0} and fake_ai["analyze"] == 2
 
-    # The website lists them best first, with a score per resume; the no-sponsorship job is hidden.
+    # The website lists all three U.S. postings using resume-fit scores, without category or visa filters.
     out = client.get("/api/jobs?state=new&min=0").json()
-    assert out["total"] == 2
+    assert out["total"] == 3
     j = out["jobs"][0]
     assert [r["label"] for r in j["by_resume"]] == ["AI resume", "Data resume"] and j["best"]["score"] == 85
     assert "description" not in j and j["closed"] is False
     assert j["is_new"] is False  # found in the first run, not the latest one
     assert client.get("/api/jobs?state=new&min=90").json()["total"] == 0
     assert client.get("/api/jobs?state=new&q=engineer%202").json()["total"] == 1
-    assert client.get("/api/jobs?state=new&startups=1").json()["total"] == 0
+    assert client.get("/api/jobs?state=new&startups=1&houston=1&energy=1&sponsors=1").json()["total"] == 3
     assert client.get("/api/notifications").json()["total"] == 0
     counts = client.get("/api/data").json()["counts"]
-    assert counts["new"] == 2 and counts["unscored"] == 0
+    assert counts["new"] == 3 and counts["unscored"] == 0
 
 
 def test_agent_uses_saved_locations_for_search_and_results(client, store, fake_ai, monkeypatch):
@@ -251,11 +269,13 @@ def test_agent_uses_saved_locations_for_search_and_results(client, store, fake_a
     austin_job = job(1, location="Austin, TX")
 
     def fake_search(keywords, include_remote, locations=None):
+        captured["keywords"] = keywords
         captured["locations"] = locations
         return [austin_job]
 
     monkeypatch.setattr(agent, "search_all", fake_search)
     agent.run(store, llm())
+    assert captured["keywords"] == ["ai engineer", "data engineer"]
     assert captured["locations"] == ["Austin, TX"]
     assert client.get("/api/jobs?state=new&min=0").json()["total"] == 1
 
@@ -387,7 +407,7 @@ def test_import_local_history_links_scores_to_resume(store, tmp_path, monkeypatc
 
     assert import_local.main() == 0
     assert import_local.main() == 0  # running again changes nothing
-    assert store.db.jobs.count_documents({}) == 1
+    assert store.db.jobs.count_documents({}) == 2
     doc = store.job(rec["id"])
     assert doc["scores"][fingerprint(RESUME_A.decode())]["score"] == 77 and doc["status"] == "applied"
     assert doc.get("best") is None  # no master resumes yet

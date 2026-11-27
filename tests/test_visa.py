@@ -52,14 +52,11 @@ def test_fetch_hn(monkeypatch):
     assert visa.posting_status(jobs[1].description) == "no"
 
 
-def test_priority_prefers_sponsors_and_drops_no_sponsorship():
+def test_sponsorship_label_remains_descriptive():
     base = {"title": "Data Engineer", "company": "Acme", "location": "Houston, TX", "description": "Spark pipelines"}
     sponsor = {**base, "visa": "yes", "h1b_history": 0}
-    unknown = {**base, "visa": "unknown", "h1b_history": 0}
     blocked = {**base, "visa": "no", "h1b_history": 50}
     assert "Sponsors visa" in priority.tags_for(sponsor) and "No sponsorship" in priority.tags_for(blocked)
-    assert priority.priority_score(sponsor, 70) > priority.priority_score(unknown, 70) > priority.priority_score(blocked, 70)
-    assert priority.scan_order(blocked, 5) < priority.scan_order(unknown, 0)
 
 
 def test_energy_tag_ignores_generic_pipeline_words():

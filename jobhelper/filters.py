@@ -1,13 +1,34 @@
-"""Cheap, local filtering: is this job in Houston / remote-US, and is the title relevant?"""
+"""Cheap, local filtering: is this job in the United States, and is the title relevant?"""
 from __future__ import annotations
 
 import html
 import re
 
+STATE_NAMES = (
+    "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut", "Delaware",
+    "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas", "Kentucky",
+    "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan", "Minnesota", "Mississippi", "Missouri",
+    "Montana", "Nebraska", "Nevada", "New Hampshire", "New Jersey", "New Mexico", "New York",
+    "North Carolina", "North Dakota", "Ohio", "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island",
+    "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington",
+    "West Virginia", "Wisconsin", "Wyoming", "District of Columbia",
+)
+STATE_CODES = frozenset(
+    "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY "
+    "NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC".split()
+)
 US_MARKERS = re.compile(
-    r"\b(us|u\.s\.?|usa|united states|north america|americas|nationwide)\b"
-    r"|\b(tx|texas|california|new york|nyc|washington|colorado|illinois|massachusetts|georgia|florida|"
-    r"north carolina|virginia|arizona|oregon|utah|minnesota|pennsylvania|ohio|michigan|new jersey)\b",
+    r"\b(?:u\.?s\.?a?\.?|united states(?: of america)?|nationwide)\b|"
+    + r"\b(?:" + "|".join(re.escape(state) for state in STATE_NAMES) + r")\b",
+    re.I,
+)
+US_CITY_MARKERS = re.compile(
+    r"\b(?:nyc|new york city|seattle|san francisco|sf bay area|bay area|austin|boston|chicago|los angeles|"
+    r"denver|atlanta|miami|san diego|washington dc|dc|portland|philadelphia|dallas|houston)\b",
+    re.I,
+)
+STATE_CODE_MARKER = re.compile(
+    r"(?:^|[,/|(-]\s*)(?:" + "|".join(sorted(STATE_CODES)) + r")\b",
     re.I,
 )
 NON_US_MARKERS = re.compile(
@@ -25,13 +46,6 @@ HOUSTON = re.compile(
     re.I,
 )
 
-# Titles that are clearly not individual-contributor engineering roles.
-EXCLUDED_TITLE = re.compile(
-    r"\b(manager|director|head of|vice president|vp|chief|recruit|recruiter|sales|account executive|"
-    r"marketing|counsel|attorney|paralegal|accountant|designer)\b",
-    re.I,
-)
-
 DEFAULT_KEYWORDS = [
     "data engineer", "ai engineer", "software engineer", "machine learning engineer", "ml engineer",
     "analytics engineer", "data platform", "backend engineer", "platform engineer", "software developer",
@@ -44,27 +58,44 @@ def is_houston(location: str) -> bool:
 
 
 OPEN_QUALIFIER = re.compile(r"\b(global|worldwide|anywhere|friendly|first)\b", re.I)
-# Inside "Remote - X", only a whole-country (or Texas) X is open to a Houston resident.
-US_COUNTRY = re.compile(r"\b(us|u\.s\.?|usa|united states|north america|americas|amer|nationwide|tx|texas)\b", re.I)
+
+
+def _is_us_region(text: str) -> bool:
+    if US_MARKERS.search(text) or US_CITY_MARKERS.search(text):
+        return True
+    if STATE_CODE_MARKER.search(text):
+        return True
+    return text.strip().upper() in STATE_CODES
 
 
 def is_remote_us(location: str, remote_flag: bool = False, country: str = "") -> bool:
-    """True when the job is remote and open to people in the United States (including Houston)."""
+    """True when the job is remote and open to people in the United States."""
     text = location or ""
     remote = remote_flag or bool(re.search(r"\bremote\b|\banywhere\b|\bdistributed\b", text, re.I))
     if not remote:
         return False
     if country:
-        return country.strip().upper() in {"US", "USA", "UNITED STATES"}
-    # "Remote - US", "Remote, Global" are open; "Remote - Seattle" means you must live near Seattle.
+        return country.strip().upper() in {"US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA"}
+    # "Remote - California" is U.S.-eligible; "Remote - London" is not.
     qualifiers = re.findall(r"remote\s*[-,:(]\s*([^;|/)]+)", text, re.I)
     if qualifiers:
-        return any(US_COUNTRY.search(q) or OPEN_QUALIFIER.search(q) or is_houston(q) for q in qualifiers)
-    if US_MARKERS.search(text):
+        return any(_is_us_region(q) or OPEN_QUALIFIER.search(q) for q in qualifiers)
+    if _is_us_region(text):
         return True
     if NON_US_MARKERS.search(text):
         return False
     return True  # plain "Remote" with no country given
+
+
+def is_us_location(location: str, remote_flag: bool = False, country: str = "") -> bool:
+    """Whether a posting is in the U.S. or is remote and U.S.-eligible."""
+    text = location or ""
+    remote = remote_flag or bool(re.search(r"\bremote\b|\banywhere\b|\bdistributed\b", text, re.I))
+    if remote:
+        return is_remote_us(text, remote_flag, country)
+    if country:
+        return country.strip().upper() in {"US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA"}
+    return _is_us_region(text)
 
 
 def location_ok(
@@ -74,9 +105,7 @@ def location_ok(
     country: str = "",
     locations: list[str] | None = None,
 ) -> bool:
-    if locations is not None:
-        if not locations:
-            return True
+    if locations:
         text = f"{location or ''} {country or ''}"
         if remote_flag:
             text += " Remote"
@@ -85,9 +114,11 @@ def location_ok(
             re.sub(r"\s+", " ", target.strip()).casefold() in text
             for target in locations if target.strip()
         )
-    if is_houston(location):
-        return True
-    return include_remote and is_remote_us(location, remote_flag, country)
+    text = location or ""
+    remote = remote_flag or bool(re.search(r"\bremote\b|\banywhere\b|\bdistributed\b", text, re.I))
+    if remote:
+        return include_remote and is_remote_us(text, remote_flag, country)
+    return is_us_location(text, remote_flag, country)
 
 
 def normalize_keywords(keywords: list[str]) -> list[str]:
@@ -102,8 +133,6 @@ def normalize_keywords(keywords: list[str]) -> list[str]:
 def title_ok(title: str, keywords: list[str]) -> bool:
     t = re.sub(r"[^a-z0-9/+ ]", " ", (title or "").lower())
     t = re.sub(r"\s+", " ", t)
-    if EXCLUDED_TITLE.search(t):
-        return False
     for k in keywords:
         words = k.split()
         if not words:

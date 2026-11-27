@@ -41,7 +41,7 @@ def _when(text: str | None) -> datetime | None:
 def history_ops(history: list[dict], resume_hash: str) -> list[UpdateOne]:
     ops = []
     for r in history:
-        if not r.get("id") or r.get("visa") == "no":
+        if not r.get("id"):
             continue
         extra = dict(r.get("extra") or {})
         extra.update(visa=r.get("visa", extra.get("visa", "unknown")),

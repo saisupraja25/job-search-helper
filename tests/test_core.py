@@ -36,7 +36,7 @@ def _jobs(n):
 
 # ---- job sources (faked HTTP) --------------------------------------------------------------
 
-def test_greenhouse_filters_and_fetches_descriptions(monkeypatch):
+def test_greenhouse_defaults_to_all_us_locations_and_fetches_descriptions(monkeypatch):
     def fake_get(url, params=None):
         if url.endswith("/jobs"):
             return {"jobs": [
@@ -44,12 +44,13 @@ def test_greenhouse_filters_and_fetches_descriptions(monkeypatch):
                  "company_name": "Acme", "first_published": "2026-10-01T00:00:00"},
                 {"id": 2, "title": "Data Engineer", "location": {"name": "London"}, "absolute_url": "https://x/2"},
                 {"id": 3, "title": "Recruiter", "location": {"name": "Houston, TX"}, "absolute_url": "https://x/3"},
+                {"id": 4, "title": "Data Engineer", "location": {"name": "Austin, TX"}, "absolute_url": "https://x/4"},
             ]}
         return {"content": "&lt;p&gt;Use Python&lt;/p&gt;"}
 
     monkeypatch.setattr(sources, "_get_json", fake_get)
     jobs = sources.fetch_greenhouse("acme", ["data engineer"], include_remote=True)
-    assert [j.id for j in jobs] == ["greenhouse:acme:1"]
+    assert [j.id for j in jobs] == ["greenhouse:acme:1", "greenhouse:acme:4"]
     assert jobs[0].description == "Use Python" and jobs[0].posted == "2026-10-01"
 
 
@@ -115,11 +116,12 @@ def test_tracker_recovers_from_corrupt_file(tmp_path):
     assert (tmp_path / "apps.corrupt.json").exists()
 
 
-def test_workday_uses_houston_location_filter(monkeypatch):
+def test_workday_uses_all_us_location_facets(monkeypatch):
     facets = [{"facetParameter": "locations", "values": [
         {"descriptor": "TX Houston - Tower", "id": "hou1", "count": 50},
-        {"descriptor": "Tulsa, OK", "id": "tul", "count": 80}]},
-        {"facetParameter": "locationHierarchy1", "values": [{"descriptor": "Houston", "id": "h2", "count": 3}]}]
+        {"descriptor": "Tulsa, OK", "id": "tul", "count": 80},
+        {"descriptor": "San Francisco, CA", "id": "ca1", "count": 30},
+        {"descriptor": "London, UK", "id": "lon", "count": 20}]}]
     posts = []
 
     def fake_post(url, body):
@@ -139,7 +141,7 @@ def test_workday_uses_houston_location_filter(monkeypatch):
     monkeypatch.setattr(sources, "_post_json", fake_post)
     monkeypatch.setattr(sources, "_get_json", fake_get)
     jobs = sources.fetch_workday(("acme", "wd5", "External", "Acme"), ["data engineer"], True)
-    assert posts[1]["appliedFacets"] == {"locations": ["hou1"]}  # biggest Houston filter, Tulsa excluded
+    assert posts[1]["appliedFacets"] == {"locations": ["hou1", "tul", "ca1"]}
     assert [j.id for j in jobs] == ["workday:acme:R1"]
     assert jobs[0].apply_url.endswith("/apply") and jobs[0].description == "Python"
     assert "Houston" in jobs[0].location

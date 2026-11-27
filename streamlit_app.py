@@ -1,4 +1,4 @@
-"""Job Search Helper: upload your resume, find matching Houston / remote-US jobs, apply faster.
+"""Job Search Helper: upload your resume, find matching U.S. jobs, apply faster.
 
 Run with:  streamlit run streamlit_app.py
 """
@@ -15,7 +15,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from jobhelper import llm as ai
-from jobhelper.filters import DEFAULT_KEYWORDS, is_houston, keyword_overlap, normalize_keywords
+from jobhelper.filters import keyword_overlap, normalize_keywords
 from jobhelper.models import Job, ResumeProfile
 from jobhelper.priority import priority_score, scan_order, tags_for
 from jobhelper.resume import ResumeError, extract_text
@@ -43,8 +43,8 @@ llm: ai.LLM = ss.llm
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def cached_search(keywords: tuple[str, ...], include_remote: bool) -> list[dict]:
-    return [j.to_dict() for j in search_all(list(keywords), include_remote)]
+def cached_search(keywords: tuple[str, ...]) -> list[dict]:
+    return [j.to_dict() for j in search_all(list(keywords))]
 
 
 # ---- Sidebar ---------------------------------------------------------------------------------
@@ -57,8 +57,6 @@ with st.sidebar:
         st.success(f"AI: {llm.model}")
         st.caption(f"via {llm.base_url}")
 
-    roles = st.text_input("Roles you want", "AI Data Engineer, Software Engineer, Data Engineer, Machine Learning Engineer")
-    include_remote = st.checkbox("Also include remote jobs open to US candidates", value=True)
     max_jobs = st.slider("How many jobs should the AI score?", 3, 45, 15, step=3,
                          help="Free AI tiers limit requests per minute and per day. "
                               f"Scoring {llm.batch_size} jobs per request, 15 jobs uses about {-(-15 // llm.batch_size)} requests.")
@@ -66,9 +64,8 @@ with st.sidebar:
     st.caption(f"AI requests this session: {llm.requests_made}")
 
 st.title("💼 Job Search Helper")
-st.write("Upload your resume. I'll find matching jobs in **Houston, TX**"
-         + (" and **remote US**" if include_remote else "")
-         + ", rank them by how well you fit, and draft a cover letter for each one you choose.")
+st.write("Upload your resume. I'll find jobs across the **United States**, including U.S.-eligible remote roles, "
+         "ranked by how well you fit based on the resume.")
 
 tab_hourly, tab_search, tab_apps = st.tabs(["⏰ Hourly matches", "🔎 Find jobs", "📋 My applications"])
 
@@ -97,41 +94,24 @@ def hourly_matches():
     applied = tracker.load()
     last = max(r["scanned_at"] for r in history)
     st.caption(f"Last scan: {last.replace('T', ' ')}  ·  {len(history)} jobs scored so far  ·  "
-               "this list refreshes itself every 5 minutes. Ranked by your preferences: "
-               "Houston, then H-1B sponsorship, oil & gas / energy, AI-LLM and data engineering; "
-               "ML-research-heavy roles lower. Jobs whose posting rules out visa sponsorship are hidden.")
+               "this list refreshes itself every 5 minutes. Ranked solely by resume fit.")
 
-    f1, f2, f3, f4, f5 = st.columns([1, 1, 1, 1, 2])
-    houston_only = f1.checkbox("Houston only", key="h_hou")
-    energy_only = f2.checkbox("Oil & gas / energy only", key="h_en")
-    hide_applied = f3.checkbox("Hide applied", value=True, key="h_app")
-    today_only = f4.checkbox("Today only", value=False, key="h_today")
-    min_fit = f5.slider("Minimum fit score", 0, 100, 55, key="h_min")
-    g1, g2, g3, g4 = st.columns([1, 1, 1, 2])
-    sponsor_only = g1.checkbox("Known H-1B sponsors only", key="h_vis",
-                               help="The posting offers sponsorship, or the employer had H-1B petitions approved "
-                                    "in FY2021-2023 (USCIS H-1B Employer Data Hub).")
-    startup_only = g2.checkbox("Startups only", key="h_st")
-    hide_closed = g3.checkbox("Hide jobs no longer listed", value=True, key="h_cl",
+    f1, f2, f3, f4 = st.columns([1, 1, 1, 2])
+    hide_applied = f1.checkbox("Hide applied", value=True, key="h_app")
+    today_only = f2.checkbox("Today only", value=False, key="h_today")
+    min_fit = f3.slider("Minimum fit score", 0, 100, 55, key="h_min")
+    hide_closed = f4.checkbox("Hide jobs no longer listed", value=True, key="h_cl",
                               help="Jobs the latest scan didn't find on the company's board anymore (usually filled).")
 
     rows = []
     for r in history:
         r = dict(r)
-        r["tags"] = tags_for(r)  # recompute so older results follow your current preferences
-        r["priority"] = priority_score(r, r["score"])
-        if r["score"] < min_fit or (hide_applied and r["id"] in applied) or "No sponsorship" in r["tags"]:
+        r["tags"] = tags_for(r)  # recompute descriptive labels for older results
+        r["priority"] = priority_score(r["score"])
+        if r["score"] < min_fit or (hide_applied and r["id"] in applied):
             continue
         r["closed"] = r.get("last_seen_open", last) < last
         if hide_closed and r["closed"]:
-            continue
-        if sponsor_only and not ({"Sponsors visa", "Sponsored H-1B before"} & set(r["tags"])):
-            continue
-        if startup_only and "Startup" not in r["tags"]:
-            continue
-        if houston_only and "Houston" not in r["tags"]:
-            continue
-        if energy_only and "Oil & Gas / Energy" not in r["tags"]:
             continue
         if today_only and not r["scanned_at"].startswith(last[:10]):
             continue
@@ -215,7 +195,7 @@ with tab_search:
         elif st.button("Analyze my resume", type="primary"):
             with st.spinner("Reading your resume..."):
                 try:
-                    ss.profile = ai.analyze_resume(llm, ss.resume_text, roles)
+                    ss.profile = ai.analyze_resume(llm, ss.resume_text, "")
                     st.rerun()
                 except ai.AIError as e:
                     st.error(str(e))
@@ -233,22 +213,21 @@ with tab_search:
             st.metric("Experience", f"{profile.years_experience:g} yrs", profile.seniority.replace("_", " "))
             st.markdown("**Skills:** " + ", ".join(profile.skills[:25]))
 
-        suggested = normalize_keywords(profile.search_keywords + roles.split(","))
+        suggested = normalize_keywords(profile.search_keywords + profile.target_titles)
         kw_text = st.text_input("Job titles to search for (comma separated, edit freely)", ", ".join(suggested))
-        keywords = normalize_keywords(kw_text.split(",")) or DEFAULT_KEYWORDS
+        keywords = normalize_keywords(kw_text.split(","))
 
         if st.button("Find matching jobs", type="primary"):
             bar = st.progress(0.0, "Searching job boards...")
-            with st.spinner("Searching about 180 company job boards plus Hacker News startup posts (about a minute)..."):
-                found = [Job(**d) for d in cached_search(tuple(keywords), include_remote)]
-                found = [j for j in found if j.extra.get("visa") != "no"]  # you need H-1B sponsorship
+            with st.spinner("Searching configured company job boards and Hacker News (about a minute)..."):
+                found = [Job(**d) for d in cached_search(tuple(keywords))]
             if not found:
                 bar.empty()
-                st.warning("No matching jobs found. Try adding more job titles, or turn on remote jobs.")
+                st.warning("No matching jobs found. Check the resume-derived job titles or add relevant titles.")
             else:
-                # Score first: Houston, H-1B sponsors, oil & gas, AI-LLM / data roles, then most skills mentioned.
-                found.sort(key=lambda j: scan_order(j.to_dict(), keyword_overlap(j.title + " " + j.description,
-                                                                                  profile.skills)), reverse=True)
+                # Score the jobs with the strongest overlap between the resume and posting first.
+                found.sort(key=lambda j: scan_order(keyword_overlap(j.title + " " + j.description, profile.skills)),
+                           reverse=True)
                 to_score = found[:max_jobs]
                 status = st.empty()
                 llm.on_wait = lambda secs, why: status.info(f"{why} {secs:.0f} seconds (normal on free tiers)...")
